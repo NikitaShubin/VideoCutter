@@ -8,6 +8,7 @@
 (шлёт repr списка с application/octet-stream), поэтому PUT делаем явным JSON.
 """
 
+import glob
 import json
 import os
 import shutil
@@ -1294,6 +1295,18 @@ class VerifyCutExtraTests(WorkspaceApiTestBase):
                 v._verify_cut(self.video, 0, self.video, 3)
         self.assertIn("сдвиг", str(ctx.exception))
 
+    def test_collect_overlapping_reports_failure(self):
+        """Пересечение (аномалия): независимая сверка, дефекты собираются."""
+        import vc_fragments.views as v
+        from videocutter.core.exporter import FFmpegError
+
+        with mock.patch.object(
+                v, "_verify_cut",
+                side_effect=[FFmpegError("bad"), None]):
+            failures = v._collect_export_cut_failures(
+                self.video, [(0, 5, "a"), (3, 8, "b")])
+        self.assertEqual([index for index, _error in failures], [0])
+
 
 class DecodeTimeoutTests(SimpleTestCase):
     def test_timeout_has_floor_for_short_clips(self):
@@ -1535,28 +1548,47 @@ class VerifyCutCountTests(WorkspaceApiTestBase):
         with self.assertRaises(FFmpegError):
             v._verify_cut(self.video, 0, cut, 10)
 
+    def test_collect_reports_only_failed_cut(self):
+        """Сбор дефектов не бросает и называет индекс сломанной нарезки."""
+        import vc_fragments.views as v
+
+        frames = self._source_frames()
+        good = self._cut_from_frames(frames[0:5], "good.mp4")
+        bad = self._cut_from_frames(frames[0:4], "bad.mp4")
+        failures = v._collect_export_cut_failures(
+            self.video, [(0, 4, good), (5, 9, bad)])
+        self.assertEqual([index for index, _error in failures], [1])
+
 
 class ExportCopyRangesTest(WorkspaceApiTestBase):
     """Выбор диапазонов копирования: только по границам GOP."""
 
     class CaptureExporter:
         calls = []
+        frames = []
+        indices = []
 
         def __init__(self, src, out_dir, **kwargs):
             self.out_dir = out_dir
             self.prefix = os.path.splitext(os.path.basename(src))[0]
 
         def extract_fragments(self, fragments, progress=None, cancelled=None,
-                              frame_ts_ranges=None, copy_ranges=None):
+                              frame_ts_ranges=None, copy_ranges=None,
+                              indices=None):
             type(self).calls.append(
                 None if copy_ranges is None else list(copy_ranges))
+            type(self).frames.append(list(fragments))
+            type(self).indices.append(
+                None if indices is None else list(indices))
+            numbers = list(indices) if indices is not None else list(
+                range(1, len(fragments) + 1))
             created = []
-            for index, _fragment in enumerate(fragments, 1):
+            for index, _fragment in zip(numbers, fragments):
                 path = os.path.join(
                     self.out_dir,
                     f".{self.prefix}_fragment_{index}.mp4")
                 with open(path, "wb") as f:
-                    f.write(b"fragment")
+                    f.write(f"fragment-{index}".encode())
                 created.append(path)
             return created
 
@@ -1570,6 +1602,8 @@ class ExportCopyRangesTest(WorkspaceApiTestBase):
     def setUp(self):
         super().setUp()
         self.CaptureExporter.calls = []
+        self.CaptureExporter.frames = []
+        self.CaptureExporter.indices = []
         self.vpts = [i * 100000 for i in range(10)]
         self.pts_patch = mock.patch.object(
             export_views.frame_provider, "get_visible_pts",
@@ -1586,8 +1620,13 @@ class ExportCopyRangesTest(WorkspaceApiTestBase):
             return_value=[0, 5])
         self.gop_patch.start()
         self.addCleanup(self.gop_patch.stop)
+        self.safe_patch = mock.patch.object(
+            export_views.frame_provider, "copy_stream_safe",
+            return_value=True)
+        self.safe_patch.start()
+        self.addCleanup(self.safe_patch.stop)
         self.verify_patch = mock.patch.object(
-            export_views, "_verify_export_cuts")
+            export_views, "_collect_export_cut_failures", return_value=[])
         self.verify_patch.start()
         self.addCleanup(self.verify_patch.stop)
 
@@ -1632,24 +1671,88 @@ class ExportCopyRangesTest(WorkspaceApiTestBase):
             export_views._run_export(self.ws_id)
         self.assertEqual(self.CaptureExporter.calls, [None])
 
-    def test_verification_failure_retries_without_copy(self):
+    def test_copy_unsafe_stream_disables_copy(self):
+        self.safe_patch.stop()
+        with mock.patch.object(
+                export_views.frame_provider, "copy_stream_safe",
+                return_value=False), \
+                mock.patch.object(export_views, "Exporter",
+                                  self.CaptureExporter):
+            export_views._run_export(self.ws_id)
+        self.assertEqual(self.CaptureExporter.calls, [[None, None]])
+
+    def test_verification_failure_reexports_only_bad_fragment(self):
+        """Сломанная копия пересжимается точечно; хорошая нарезка цела."""
         from videocutter.core.exporter import FFmpegError
 
-        self._set_fragments((0, 4))
+        self._set_fragments((0, 4), (5, 9))
         self.verify_patch.stop()
         with mock.patch.object(
-                export_views, "_verify_export_cuts",
-                side_effect=[FFmpegError("copy mismatch"), None]) as verify, \
+                export_views, "_collect_export_cut_failures",
+                side_effect=[
+                    [(1, FFmpegError("copy mismatch"))],
+                    [],
+                ]) as verify, \
                 mock.patch.object(export_views, "Exporter",
                                   self.CaptureExporter):
             export_views._run_export(self.ws_id)
         self.assertEqual(verify.call_count, 2)
         self.assertEqual(
             self.CaptureExporter.calls,
-            [[(0.0, 0.5)], None])
+            [[(0.0, 0.5), (0.5, None)], None])
+        self.assertEqual(self.CaptureExporter.frames, [[(0, 4), (5, 9)],
+                                                       [(5, 9)]])
+        self.assertEqual(self.CaptureExporter.indices, [None, [2]])
+        with EXPORTS_LOCK:
+            state = dict(EXPORTS[self.ws_id])
+        self.assertEqual(state["state"], "done", state)
+        out_dir = os.path.join(self.ws_dir, "exports")
+        first = glob.glob(os.path.join(out_dir, "*_fragment_1.mp4"))
+        second = glob.glob(os.path.join(out_dir, "*_fragment_2.mp4"))
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        with open(first[0], "rb") as f:
+            self.assertEqual(f.read(), b"fragment-1")
+        with open(second[0], "rb") as f:
+            self.assertEqual(f.read(), b"fragment-2")
+
+    def test_verification_failure_of_reencoded_fragment_fails_export(self):
+        """Пересжатие — не гарантия: повторный дефект валит экспорт."""
+        from videocutter.core.exporter import FFmpegError
+
+        self._set_fragments((0, 4))
+        self.verify_patch.stop()
+        with mock.patch.object(
+                export_views, "_collect_export_cut_failures",
+                side_effect=[
+                    [(0, FFmpegError("copy mismatch"))],
+                    [(0, FFmpegError("still bad"))],
+                ]), \
+                mock.patch.object(export_views, "Exporter",
+                                  self.CaptureExporter):
+            export_views._run_export(self.ws_id)
         with EXPORTS_LOCK:
             state = EXPORTS[self.ws_id]["state"]
-        self.assertEqual(state, "done")
+        self.assertEqual(state, "error")
+        self.assertIn("still bad", EXPORTS[self.ws_id]["error"])
+
+    def test_verification_failure_without_copy_fails_immediately(self):
+        """Плохой фрагмент уже собран пересжатием — повторять нечего."""
+        from videocutter.core.exporter import FFmpegError
+
+        self._set_fragments((1, 4))
+        self.verify_patch.stop()
+        with mock.patch.object(
+                export_views, "_collect_export_cut_failures",
+                return_value=[(0, FFmpegError("source is broken"))]), \
+                mock.patch.object(export_views, "Exporter",
+                                  self.CaptureExporter):
+            export_views._run_export(self.ws_id)
+        self.assertEqual(len(self.CaptureExporter.calls), 1)
+        with EXPORTS_LOCK:
+            state = EXPORTS[self.ws_id]["state"]
+        self.assertEqual(state, "error")
+        self.assertIn("source is broken", EXPORTS[self.ws_id]["error"])
 
 
 class RunExportErrorTests(WorkspaceApiTestBase):

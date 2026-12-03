@@ -8,11 +8,13 @@ import {
   type MutableRefObject,
 } from "react";
 import {
-  cancelExport,
+  AuthError,
+  cancelExportJob,
   deleteExport,
   frameUrl,
   getExportJobStatus,
   getExportStatus,
+  getTaskExportStatus,
   getPair,
   replaceFragments,
   savePosition,
@@ -51,6 +53,19 @@ import { type ExportItem, type ExportStatus, type VideoPairDetail } from "../typ
 // умножается на devicePixelRatio в эффекте ниже.
 const STATUS_W = 800;
 const STATUS_H = 36;
+
+// Опрос переживает серию сетевых сбоев: 15 тиков по 2 с — полминуты на
+// перезапуск сервиса или мобильный провал. Только потом честная ошибка.
+const EXPORT_POLL_FAILURE_LIMIT = 15;
+
+/** HTTP-статус ошибки API (json() прикладывает его к Error). */
+function httpStatus(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null || !("status" in error)) {
+    return undefined;
+  }
+  const status = (error as { status?: unknown }).status;
+  return typeof status === "number" ? status : undefined;
+}
 
 // Ландшафт телефона: верхняя шапка лежит поверх кадра. Прячем её после
 // бездействия, как в видеоплеере: кадр остаётся чистым, а движение/тап
@@ -418,8 +433,16 @@ export function CutEditor({
   // (exporting нет в deps эффекта), а повторный запуск/отмена идут через E.
   const exportingRef = useRef(false);
   const pollTimerRef = useRef<number | null>(null);
+  // Поколение опроса: ответ, пришедший после остановки/перезапуска, устарел.
+  const pollGenerationRef = useRef(0);
   // id фоновой операции: опрос идёт по нему, а не по всей истории задачи.
   const exportJobIdRef = useRef<string | null>(null);
+  // Запись операции пропала — дальше истина в папке задачи (sidecar).
+  const pollLegacyRef = useRef(false);
+  // Счётчик подряд идущих сбоев: одиночный провал сети не повод сдаваться.
+  const pollFailuresRef = useRef(0);
+  // Отмена нажата, пока сервер ещё принимает заявку: выполним после старта.
+  const pendingCancelRef = useRef(false);
 
   const modelRef = useRef<FragmentModel | null>(null);
   if (!modelRef.current) modelRef.current = new FragmentModel(0);
@@ -1539,6 +1562,9 @@ export function CutEditor({
   };
 
   const stopPolling = () => {
+    // Новое поколение: ответы уже запущенных запросов устарели и не должны
+    // ни менять экран, ни показывать ошибку после завершения экспорта.
+    pollGenerationRef.current += 1;
     if (pollTimerRef.current !== null) {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -1550,51 +1576,110 @@ export function CutEditor({
     setExportingUi(false);
     setExportProgress(null);
     exportJobIdRef.current = null;
+    pollLegacyRef.current = false;
+    pollFailuresRef.current = 0;
+    pendingCancelRef.current = false;
+  };
+
+  const applyExportPoll = (st: ExportStatus) => {
+    if (st.state === "running" || st.state === "cancelling") {
+      const total = st.total ?? 1;
+      setExportProgress((st.index ?? 0) / Math.max(1, total));
+      return;
+    }
+    finishExportUi();
+    if (st.state === "done") {
+      setExportItems(st.files ?? []);
+      flash(`Экспортировано фрагментов: ${st.files?.length ?? 0}`);
+    } else if (st.state === "cancelled") {
+      flash("Экспорт отменён");
+    } else if (st.state === "error") {
+      flash(`Ошибка экспорта: ${st.error ?? "неизвестно"}`, "error");
+    } else {
+      // idle: ни записи операции, ни актуальных файлов на диске.
+      flash("Экспорт прерван (нет статуса на сервере)", "error");
+    }
   };
 
   const startPolling = () => {
     stopPolling();
+    const generation = pollGenerationRef.current;
+    const isCurrent = () => generation === pollGenerationRef.current;
+    pollFailuresRef.current = 0;
     pollTimerRef.current = window.setInterval(async () => {
       let st: ExportStatus;
       try {
-        st = exportJobIdRef.current
-          ? await getExportJobStatus(exportJobIdRef.current)
-          : await getExportStatus(pairId);
+        st = pollLegacyRef.current
+          ? await getTaskExportStatus(pairId)
+          : exportJobIdRef.current
+            ? await getExportJobStatus(exportJobIdRef.current)
+            : await getExportStatus(pairId);
       } catch (e) {
+        if (!isCurrent()) return;
+        // Потеря доступа не лечится повтором: сразу объясняем и сдаёмся.
+        if (e instanceof AuthError
+            || httpStatus(e) === 401 || httpStatus(e) === 403) {
+          finishExportUi();
+          flash(`Ошибка опроса экспорта: ${failureReason(e)}`, "error");
+          return;
+        }
+        // Запись операции могла исчезнуть (сменился state root), но файлы
+        // на диске — источник правды: одна сверка вместо ложной ошибки.
+        if (!pollLegacyRef.current && httpStatus(e) === 404) {
+          try {
+            const disk = await getTaskExportStatus(pairId);
+            if (!isCurrent()) return;
+            pollLegacyRef.current = true;
+            pollFailuresRef.current = 0;
+            applyExportPoll(disk);
+            return;
+          } catch (diskError) {
+            if (!isCurrent()) return;
+            e = diskError;
+          }
+        }
+        pollFailuresRef.current += 1;
+        if (pollFailuresRef.current < EXPORT_POLL_FAILURE_LIMIT) return;
         finishExportUi();
         flash(`Ошибка опроса экспорта: ${failureReason(e)}`, "error");
         return;
       }
-      if (st.state === "running" || st.state === "cancelling") {
-        const total = st.total ?? 1;
-        setExportProgress((st.index ?? 0) / Math.max(1, total));
-      } else if (st.state === "done") {
-        finishExportUi();
-        setExportItems(st.files ?? []);
-        flash(`Экспортировано фрагментов: ${st.files?.length ?? 0}`);
-      } else if (st.state === "cancelled") {
-        finishExportUi();
-        flash("Экспорт отменён");
-      } else if (st.state === "error") {
-        finishExportUi();
-        flash(`Ошибка экспорта: ${st.error ?? "неизвестно"}`, "error");
-      } else {
-        // idle: сервер забыл статус (рестарт) — дальше ждать нечего.
-        finishExportUi();
-        flash("Экспорт прерван (нет статуса на сервере)", "error");
-      }
+      if (!isCurrent()) return;
+      pollFailuresRef.current = 0;
+      applyExportPoll(st);
     }, 2000);
+  };
+
+  const requestCancel = async (jobId: string) => {
+    try {
+      await cancelExportJob(jobId);
+    } catch (e) {
+      // Операция могла завершиться между кликом и отменой — это не сбой.
+      try {
+        const st = await getExportJobStatus(jobId);
+        if (st.state === "running" || st.state === "cancelling") {
+          flash(`Не удалось отменить экспорт: ${failureReason(e)}`, "error");
+        } else {
+          applyExportPoll(st);
+        }
+      } catch {
+        flash(`Не удалось отменить экспорт: ${failureReason(e)}`, "error");
+      }
+    }
   };
 
   const handleExport = async (force = false) => {
     // Повтор во время экспорта — отмена, а не второй запуск (кнопка и E
     // работают как переключатель).
     if (exportingRef.current) {
-      try {
-        await cancelExport(pairId);
-      } catch (e) {
-        flash(`Не удалось отменить экспорт: ${failureReason(e)}`, "error");
+      const jobId = exportJobIdRef.current;
+      if (jobId === null) {
+        // POST ещё в полёте: отменять нечего, но нажатие не теряем.
+        pendingCancelRef.current = true;
+        flash("Экспорт запускается — отмена после старта");
+        return;
       }
+      await requestCancel(jobId);
       return;
     }
     // Нет фрагментов — экспортировать нечего. Кнопка уже заблокирована,
@@ -1605,10 +1690,12 @@ export function CutEditor({
     }
     setExportingUi(true);
     setExportProgress(0);
-    startPolling();
     try {
       // Актуальность решает сервер по хешу (границы+видео): совпал — сразу
       // done с файлами, иначе прогон. Локальных сравнений больше нет.
+      // Опрос начинаем только после ответа: пока сервер принимает заявку,
+      // в истории задачи ещё нет операции, и первый тик принял бы пустоту
+      // за потерянный статус (на медленном POST — ложное «прерван»).
       const st = await startExport(pairId, force);
       if (st.jobId) exportJobIdRef.current = st.jobId;
       if (st.state === "done") {
@@ -1616,14 +1703,60 @@ export function CutEditor({
         setExportItems(st.files ?? []);
         flash(`Нарезки актуальны, файлов: ${st.files?.length ?? 0}`);
         finishExportUi();
-      } else if (st.state !== "running") {
+      } else if (st.state === "running" || st.state === "cancelling") {
+        if (pendingCancelRef.current && st.jobId) {
+          pendingCancelRef.current = false;
+          await requestCancel(st.jobId);
+        }
+        if (exportingRef.current) startPolling();
+      } else {
         finishExportUi();
         if (st.state === "error") flash(`Ошибка экспорта: ${st.error ?? "неизвестно"}`, "error");
         else flash("Экспорт не запущен", "error");
       }
     } catch (e) {
-      finishExportUi();
-      flash(`Ошибка экспорта: ${failureReason(e)}`, "error");
+      // Ответ мог потеряться, хотя операция уже создана на сервере:
+      // подхватываем её, вместо ложного «ошибка экспорта».
+      let adopted: ExportStatus | null = null;
+      try {
+        adopted = await getExportStatus(pairId);
+      } catch {
+        /* проверим диск ниже */
+      }
+      if (
+        !adopted ||
+        (adopted.state !== "running" && adopted.state !== "cancelling")
+      ) {
+        try {
+          adopted = await getTaskExportStatus(pairId);
+        } catch {
+          adopted = null;
+        }
+      }
+      if (
+        adopted &&
+        (adopted.state === "running" || adopted.state === "cancelling")
+      ) {
+        const cancelPending = pendingCancelRef.current;
+        pendingCancelRef.current = false;
+        if (adopted.jobId) exportJobIdRef.current = adopted.jobId;
+        else pollLegacyRef.current = true;
+        const total = adopted.total ?? 1;
+        setExportProgress((adopted.index ?? 0) / Math.max(1, total));
+        // Отмена, нажатая во время старта, не должна потеряться вместе
+        // с ответом: операция уже есть — отменяем её по id.
+        if (cancelPending && adopted.jobId) {
+          await requestCancel(adopted.jobId);
+        }
+        if (exportingRef.current) startPolling();
+      } else if (adopted && adopted.state === "done") {
+        setExportItems(adopted.files ?? []);
+        flash(`Экспортировано фрагментов: ${adopted.files?.length ?? 0}`);
+        finishExportUi();
+      } else {
+        finishExportUi();
+        flash(`Ошибка экспорта: ${failureReason(e)}`, "error");
+      }
     }
   };
 

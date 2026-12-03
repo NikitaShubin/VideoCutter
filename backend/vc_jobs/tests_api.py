@@ -21,6 +21,7 @@ import vc_jobs
 import workspace
 from vc_jobs.activity import ActivityLog
 from vc_jobs.archive_cache import ArchiveCache
+from vc_jobs.model import now_iso
 from vc_jobs.registry import JobRegistry, JobType
 from vc_jobs.scheduler import JobSpec, Scheduler
 from vc_jobs.store import JobStore
@@ -667,6 +668,23 @@ class OwnerTests(JobsApiTestBase):
         self.assertEqual(alice["owner"], "alice")
         self.assertEqual(bob_list["jobs"], [])
         self.assertEqual(bob_detail.status_code, 404)
+
+    def test_restricted_limit_counts_only_own_jobs(self):
+        os.environ["VC_TRUST_PROXY"] = "1"
+        own = self.create(headers={"HTTP_X_VC_USER": "alice"})
+        self.wait_done(own["id"])
+        # Сортировка идёт по created_at с точностью до миллисекунды: чужая
+        # запись обязана быть заведомо новее, иначе тест зависит от UUID.
+        own_created = self.scheduler.get(own["id"]).created_at
+        while now_iso() == own_created:
+            time.sleep(0.001)
+        foreign = self.create(headers={"HTTP_X_VC_USER": "bob"})
+        self.wait_done(foreign["id"])
+
+        body = self.client.get(
+            JOBS, {"limit": 1}, HTTP_X_VC_USER="alice").json()
+
+        self.assertEqual([job["id"] for job in body["jobs"]], [own["id"]])
 
     def test_proxy_without_user_falls_back_to_local(self):
         os.environ["VC_TRUST_PROXY"] = "1"

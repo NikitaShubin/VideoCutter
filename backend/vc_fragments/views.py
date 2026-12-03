@@ -401,25 +401,35 @@ def _compare_cut_raws(src_raw, start_index: int, src_available: int,
                 f"(ssd={nom:.1f} > {VERIFY_SSD_MAX}): {cut_path}")
 
 
-def _verify_export_cuts(src_path: str, items, cancelled=None) -> None:
+def _collect_export_cut_failures(src_path: str, items, cancelled=None):
     """Сверка всех нарезок прогона: один проход исходника от кадра 0.
 
-    ``items`` — (start, end, cut_path). Фрагменты не пересекаются и
-    проверяются по возрастанию start: исходник декодируется секвентально
-    до максимального end без seek'ов, поэтому ординалы точны. И исходник,
-    и каждая нарезка декодируются в raw-файлы на диске и сверяются
-    потоково — память не зависит от длины фрагмента. Пересечение
-    (аномалия) — независимая сверка каждого: общий проход для
-    пересекающихся диапазонов не определён.
+    ``items`` — (start, end, cut_path). Возвращает список ``(index, error)``
+    в порядке ``items``; несовпадение не бросается наружу, чтобы обвязка
+    могла переэкспортировать только сломанные нарезки. Отмена и прочие
+    сбои пробрасываются.
+
+    Фрагменты не пересекаются и проверяются по возрастанию start:
+    исходник декодируется секвентально до максимального end без seek'ов,
+    поэтому ординалы точны. И исходник, и каждая нарезка декодируются в
+    raw-файлы на диске и сверяются потоково — память не зависит от длины
+    фрагмента. Пересечение (аномалия) — независимая сверка каждого: общий
+    проход для пересекающихся диапазонов не определён.
     """
+    failures = []
     if not items:
-        return
-    ordered = sorted(items, key=lambda item: item[0])
+        return failures
+    order = sorted(range(len(items)), key=lambda i: items[i][0])
+    ordered = [items[i] for i in order]
     if any(ordered[i][0] <= ordered[i - 1][1]
            for i in range(1, len(ordered))):
-        for start, end, cut_path in ordered:
-            _verify_cut(src_path, start, cut_path, end - start + 1)
-        return
+        for i in order:
+            start, end, cut_path = items[i]
+            try:
+                _verify_cut(src_path, start, cut_path, end - start + 1)
+            except FFmpegError as error:
+                failures.append((i, error))
+        return failures
 
     frames_wanted = max(end for _, end, _ in ordered) + 1
     fd, raw_path = tempfile.mkstemp(prefix="vc-verify-", suffix=".raw")
@@ -432,27 +442,39 @@ def _verify_export_cuts(src_path: str, items, cancelled=None) -> None:
             src_path, frames_wanted, raw_path, cancelled=cancelled)
         available = _raw_frame_count(raw_path)
         with open(raw_path, "rb") as raw_file:
-            for start, end, cut_path in ordered:
+            for i in order:
+                start, end, cut_path = items[i]
                 expected_count = end - start + 1
-                _decode_to_raw(
-                    cut_path, expected_count + 1, cut_raw_path,
-                    cancelled=cancelled, what="нарезки")
-                cut_count = _raw_frame_count(cut_raw_path)
-                _require_cut_count(cut_count, expected_count, cut_path)
-                # Читатель открывается заново на каждую нарезку: файл
-                # перезаписан, и буфер прежнего дескриптора мог бы отдать
-                # миниатюры предыдущего фрагмента.
-                with open(cut_raw_path, "rb") as cut_raw:
-                    _compare_cut_raws(
-                        raw_file, start, available, cut_raw,
-                        expected_count, src_path, cut_path)
+                try:
+                    _decode_to_raw(
+                        cut_path, expected_count + 1, cut_raw_path,
+                        cancelled=cancelled, what="нарезки")
+                    cut_count = _raw_frame_count(cut_raw_path)
+                    _require_cut_count(cut_count, expected_count, cut_path)
+                    # Читатель открывается заново на каждую нарезку: файл
+                    # перезаписан, и буфер прежнего дескриптора мог бы
+                    # отдать миниатюры предыдущего фрагмента.
+                    with open(cut_raw_path, "rb") as cut_raw:
+                        _compare_cut_raws(
+                            raw_file, start, available, cut_raw,
+                            expected_count, src_path, cut_path)
+                except FFmpegError as error:
+                    failures.append((i, error))
     finally:
         for path in (raw_path, cut_raw_path):
             try:
                 os.unlink(path)
             except OSError:
                 pass
+    return failures
 
+
+def _verify_export_cuts(src_path: str, items, cancelled=None) -> None:
+    """Полная сверка нарезок; первый дефект — исключение (контракт тестов)."""
+    failures = _collect_export_cut_failures(
+        src_path, items, cancelled=cancelled)
+    if failures:
+        raise failures[0][1]
 
 
 def _remove_created_since(out_dir: str, before: set) -> None:
@@ -543,6 +565,9 @@ def _run_export(ws_id: str, hooks=None) -> None:
         copy_ranges = []
         if not by_count:
             gop_starts = set(frame_provider.get_gop_starts(ws.original))
+            # Контейнер и кодек могут делать копирование небезопасным
+            # (B-кадры в MKV/AVI): тогда весь набор идёт пересжатием.
+            copy_safe = frame_provider.copy_stream_safe(ws.original)
             last = len(vpts) - 1
             for (start, end) in fragments:
                 if not 0 <= start <= end < len(vpts):
@@ -554,7 +579,7 @@ def _run_export(ws_id: str, hooks=None) -> None:
                 # фрагмент обязан начинаться с ключевого кадра и
                 # заканчиваться последним кадром группы или файла.
                 # Иначе в нарезку попали бы чужие кадры.
-                if start in gop_starts and (
+                if copy_safe and start in gop_starts and (
                         end == last or end + 1 in gop_starts):
                     t1 = None if end == last else vpts[end + 1] / 1e6
                     copy_ranges.append((vpts[start] / 1e6, t1))
@@ -585,17 +610,40 @@ def _run_export(ws_id: str, hooks=None) -> None:
                     for (start, end), path in zip(fragments, created)]
 
         items = extract(copy_ranges)
-        try:
-            _verify_export_cuts(ws.original, items, cancelled=cancelled)
-        except FFmpegError:
-            # Копирование дало не тот поток (например, открытый GOP или
-            # нестандартный контейнер). Неподтверждённые файлы не
-            # публикуем: повторяем весь набор пересжатием.
-            if not copy_ranges or not any(copy_ranges):
-                raise
-            _remove_created_since(out_dir, before)
-            items = extract(None)
-            _verify_export_cuts(ws.original, items, cancelled=cancelled)
+
+        def retry_failed(failed_indices):
+            """Пересжимает только сломанные нарезки, сохраняя их номера."""
+            subset = [fragments[i] for i in failed_indices]
+            ranges = None if frame_ts_ranges is None else [
+                frame_ts_ranges[i] for i in failed_indices]
+            numbering = [i + 1 for i in failed_indices]
+            created = exporter.extract_fragments(
+                subset, progress=progress, cancelled=cancelled,
+                frame_ts_ranges=ranges, copy_ranges=None,
+                indices=numbering)
+            for index, path in zip(failed_indices, created):
+                start, end, _old = items[index]
+                items[index] = (start, end, path)
+
+        failures = _collect_export_cut_failures(
+            ws.original, items, cancelled=cancelled)
+        if failures:
+            retry = []
+            for index, error in failures:
+                # Фрагмент, собранный пересжатием, уже прошёл основной
+                # пайплайн: повтор той же команды ничего не изменит.
+                if copy_ranges is None or copy_ranges[index] is None:
+                    raise error
+                retry.append(index)
+            # Копирование дало не тот поток (открытый GOP, B-кадры,
+            # нестандартный контейнер). Удалять и пересжимать весь набор
+            # незачем: хорошие нарезки уже подтверждены полной сверкой.
+            retry_failed(retry)
+            remaining = _collect_export_cut_failures(
+                ws.original, [items[index] for index in retry],
+                cancelled=cancelled)
+            if remaining:
+                raise remaining[0][1]
         published = [exporter.publish(path) for _, _, path in items]
         vid = _video_identity(ws.original)
         task_hash = _task_hash(frags, vid["size"], vid["mtime_ns"]) \

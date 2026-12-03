@@ -10,7 +10,9 @@ import {
   downloadFile,
   frameUrl,
   getAuthToken,
+  getExportJobStatus,
   getExportStatus,
+  getTaskExportStatus,
   importBackup,
   listPairs,
   projectBackupUrl,
@@ -287,6 +289,68 @@ describe("fetch-слой", () => {
       "a_fragment_1.mp4",
       "a_fragment_2.mp4",
     ]);
+  });
+
+  it("прерванный возобновляемый экспорт остаётся в опросе", async () => {
+    queued.push({
+      status: 200,
+      json: {
+        job: {
+          id: "j1",
+          type: "export.fragments",
+          status: "interrupted",
+          display_status: "interrupted",
+          progress: { current: 1, total: 2, unit: "фрагмент", message: "" },
+          result: null,
+          error: { code: "interrupted", message: "Сервис остановлен" },
+        },
+      },
+    });
+    const st = await getExportJobStatus("j1");
+    expect(st.state).toBe("running");
+    expect(st.jobId).toBe("j1");
+  });
+
+  it("getTaskExportStatus читает диск и переводит queued в running", async () => {
+    queued.push({
+      status: 200,
+      json: { state: "queued", position: 1, total: 2 },
+    });
+    const st = await getTaskExportStatus("a");
+    expect(seen[0].url).toBe("/api/v1/pairs/a/export/status");
+    expect(st).toMatchObject({ state: "running", index: 0, total: 2 });
+  });
+
+  it("getTaskExportStatus отдаёт готовые файлы с диска", async () => {
+    queued.push({
+      status: 200,
+      json: {
+        state: "done",
+        files: [
+          {
+            index: 1,
+            filename: "source_fragment_1.mp4",
+            url: "/api/v1/pairs/a/export/source_fragment_1.mp4",
+          },
+        ],
+      },
+    });
+    const st = await getTaskExportStatus("a");
+    expect(st.state).toBe("done");
+    expect(st.files?.map((f) => f.filename)).toEqual([
+      "source_fragment_1.mp4",
+    ]);
+  });
+
+  it("ошибка API несёт HTTP-статус для решения о повторе", async () => {
+    queued.push({
+      status: 404,
+      statusText: "Not Found",
+      json: { error: "операция не найдена" },
+    });
+    await expect(getExportJobStatus("j1")).rejects.toMatchObject({
+      status: 404,
+    });
   });
 
   it("deleteProject строит query with_tasks/to", async () => {

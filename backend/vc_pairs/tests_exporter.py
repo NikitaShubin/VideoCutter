@@ -71,6 +71,44 @@ class ExporterPublishTest(SimpleTestCase):
         self.assertFalse(os.path.exists(partial))
 
 
+class ExporterIndicesTest(SimpleTestCase):
+    """Переэкспорт подмножества сохраняет номера исходного набора."""
+
+    def setUp(self):
+        self.out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.out, True)
+        self.src = os.path.join(
+            os.path.dirname(__file__), "..", "testdata", "test.mp4")
+
+    def test_subset_uses_original_fragment_number(self):
+        seen = []
+        created = Exporter(self.src, self.out).extract_fragments(
+            [(0, 3)], indices=[2],
+            progress=lambda ind, total, frag: seen.append((ind, total)))
+        self.assertEqual(os.path.basename(created[0]),
+                         ".test_fragment_2.mp4")
+        self.assertEqual(seen, [(2, 1)])
+
+    def test_indices_length_mismatch(self):
+        from videocutter.core.exporter import FFmpegError
+
+        with self.assertRaises(FFmpegError):
+            Exporter(self.src, self.out).extract_fragments(
+                [(0, 3)], indices=[1, 2])
+
+    def test_subset_ranges_use_position_not_fragment_number(self):
+        """Параллельные диапазоны относятся к подмножеству, не к номеру."""
+        from vc_fragments.views import _frame_ts_bounds
+        from vc_pairs import frame_provider as fp
+
+        vpts = fp.get_visible_pts(self.src)
+        created = Exporter(self.src, self.out).extract_fragments(
+            [(2, 5)],
+            frame_ts_ranges=[_frame_ts_bounds(vpts, 2, 5)],
+            indices=[2])
+        self.assertEqual(_ffprobe_count(created[0]), 4)
+
+
 class ExporterRangeTest(SimpleTestCase):
     def test_n_range_is_inclusive(self):
         """between(n,start,end) — ровно end-start+1 кадров, без +1."""
@@ -133,21 +171,23 @@ class ExporterRangeTest(SimpleTestCase):
 class ExporterCopyCommandTest(SimpleTestCase):
     """Копирование без пересжатия: команда и ограничения применимости."""
 
-    def test_copy_command_stream_copies_keyframe_range(self):
+    def test_copy_command_caps_exact_frame_count(self):
+        """Копирование: -frames:v вместо -t (у B-кадров -t берёт лишний)."""
         cmd = Exporter("a.mp4", "/tmp").build_command(
             10, 19, "/tmp/x.mp4", copy_range=(1.5, 2.5))
         self.assertEqual(cmd[cmd.index("-ss") + 1], "1.500000")
-        self.assertEqual(cmd[cmd.index("-t") + 1], "1.000000")
+        self.assertEqual(cmd[cmd.index("-frames:v") + 1], "10")
+        self.assertNotIn("-t", cmd)
         self.assertEqual(cmd[cmd.index("-c") + 1], "copy")
         self.assertEqual(cmd[cmd.index("-map") + 1], "0:v:0")
         self.assertIn("-an", cmd)
         self.assertNotIn("-vf", cmd)
-        self.assertNotIn("-frames:v", cmd)
 
-    def test_copy_command_to_eof_has_no_duration(self):
+    def test_copy_command_to_eof_caps_frame_count(self):
         cmd = Exporter("a.mp4", "/tmp").build_command(
             0, 9, "/tmp/x.mp4", copy_range=(0.0, None))
         self.assertIn("-ss", cmd)
+        self.assertEqual(cmd[cmd.index("-frames:v") + 1], "10")
         self.assertNotIn("-t", cmd)
         self.assertEqual(cmd[cmd.index("-c") + 1], "copy")
 
@@ -158,10 +198,16 @@ class ExporterCopyCommandTest(SimpleTestCase):
         self.assertIn("-c:v", cmd)
 
     def test_copy_ignored_for_unsafe_container(self):
-        cmd = Exporter("a.avi", "/tmp").build_command(
-            0, 9, "/tmp/x.avi", copy_range=(0.0, None))
+        cmd = Exporter("a.mpg", "/tmp").build_command(
+            0, 9, "/tmp/x.mpg", copy_range=(0.0, None))
         self.assertNotIn("copy", cmd)
         self.assertIn("-vf", cmd)
+
+    def test_copy_allowed_for_avi(self):
+        """AVI без B-кадров (решает обвязка) — копирование разрешено."""
+        cmd = Exporter("a.avi", "/tmp").build_command(
+            0, 9, "/tmp/x.avi", copy_range=(0.0, None))
+        self.assertEqual(cmd[cmd.index("-c") + 1], "copy")
 
     def test_copy_ignored_when_container_changes(self):
         """webm/ogv получают .mp4 — копирование потока небезопасно."""
@@ -176,6 +222,13 @@ class ExporterCopyCommandTest(SimpleTestCase):
         with self.assertRaises(FFmpegError):
             Exporter("a.mp4", "/tmp").build_command(
                 0, 9, "/tmp/x.mp4", copy_range=(2.0, 2.0))
+
+    def test_copy_rejects_empty_frame_span(self):
+        from videocutter.core.exporter import FFmpegError
+
+        with self.assertRaises(FFmpegError):
+            Exporter("a.mp4", "/tmp").build_command(
+                5, 4, "/tmp/x.mp4", copy_range=(0.0, 1.0))
 
     def test_copy_ranges_length_mismatch(self):
         from videocutter.core.exporter import FFmpegError
@@ -516,6 +569,64 @@ class ExporterCopyTest(SimpleTestCase):
         self.assertEqual(calls[0][calls[0].index("-c") + 1], "copy")
         self.assertIn("-vf", calls[1])
         self.assertEqual(_ffprobe_count(created[0]), self.N)
+
+
+class ExporterCopyExactCountTest(SimpleTestCase):
+    """Копирование с -frames:v точно на B-кадрах и на AVI без B-кадров."""
+
+    N = 40
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            raise unittest.SkipTest("ffmpeg/ffprobe не найдены")
+        super().setUpClass()
+        cls.tmpdir = tempfile.TemporaryDirectory(prefix="vccopyexact_")
+        cls.paths = {}
+        for name, ext, bframes in (("mp4_b", "mp4", 2),
+                                   ("avi_nob", "avi", 0)):
+            path = os.path.join(cls.tmpdir.name, f"{name}.{ext}")
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi",
+                 "-i", f"testsrc2=size=64x64:rate=25:duration={cls.N / 25}",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-g", "10",
+                 "-bf", str(bframes), "-pix_fmt", "yuv420p", path],
+                check=True, capture_output=True)
+            assert _ffprobe_count(path) == cls.N
+            cls.paths[name] = path
+
+    @classmethod
+    def tearDownClass(cls):
+        from vc_pairs import frame_provider as fp
+        for path in cls.paths.values():
+            fp.close_source(path)
+        cls.tmpdir.cleanup()
+        super().tearDownClass()
+
+    def _copy_middle_gop(self, path):
+        import vc_fragments.views as export_views
+        from vc_fragments.views import _frame_ts_bounds
+        from vc_pairs import frame_provider as fp
+
+        vpts = fp.get_visible_pts(path)
+        gops = fp.get_gop_starts(path)
+        self.assertIn(10, gops)
+        stop = vpts[20] / 1e6
+        out = tempfile.mkdtemp(dir=self.tmpdir.name)
+        self.addCleanup(shutil.rmtree, out, True)
+        created = Exporter(path, out).extract_fragments(
+            [(10, 19)],
+            frame_ts_ranges=[_frame_ts_bounds(vpts, 10, 19)],
+            copy_ranges=[(vpts[10] / 1e6, stop)])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(_ffprobe_count(created[0]), 10)
+        export_views._verify_cut(path, 10, created[0], 10)
+
+    def test_mp4_b_frames_copy_is_frame_exact(self):
+        self._copy_middle_gop(self.paths["mp4_b"])
+
+    def test_avi_without_b_frames_copy_is_frame_exact(self):
+        self._copy_middle_gop(self.paths["avi_nob"])
 
 
 class StartOffsetTest(SimpleTestCase):

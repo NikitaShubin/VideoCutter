@@ -122,11 +122,17 @@ def jobs_collection(request):
             limit = int(request.GET.get("limit", "100"))
         except ValueError:
             return _error("limit должен быть числом")
+        owner = request.GET.get("owner") or None
+        if identity[2]:
+            # Ограниченный пользователь видит только своё, и фильтр обязан
+            # работать до limit: чужая свежая запись иначе съедает лимит,
+            # а своя операция пропадает из ответа (в т.ч. активный экспорт).
+            owner = identity[0]
         try:
             jobs, cursor = scheduler.list(
                 type=request.GET.get("type") or None,
                 status=request.GET.get("status") or None,
-                owner=(request.GET.get("owner") or None),
+                owner=owner,
                 target=request.GET.get("target") or None,
                 project_id=request.GET.get("project_id") or None,
                 active=request.GET.get("active") in ("1", "true", "yes"),

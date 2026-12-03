@@ -27,7 +27,10 @@ class ExportCancelled(RuntimeError):
 # Контейнеры, в которых копирование потока без пересжатия проверено:
 # метки/индексы ключевых кадров читаются ffmpeg точно, а смена контейнера
 # не требуется (webm/ogv получают .mp4 и потому копированию не подлежат).
-_COPY_SAFE_EXTS = (".mp4", ".mov", ".m4v", ".mkv")
+# Разрешение контейнера — необходимое, но не достаточное условие: обвязка
+# дополнительно проверяет кодек/B-кадры и достоверность PTS
+# (frame_provider.copy_stream_safe). AVI без B-кадров копируется точно.
+_COPY_SAFE_EXTS = (".mp4", ".mov", ".m4v", ".mkv", ".avi")
 
 
 def _seconds(value: float) -> str:
@@ -77,13 +80,18 @@ class Exporter:
         return ext in _COPY_SAFE_EXTS
 
     def _build_copy_command(self, target_file: str,
-                            copy_range: Tuple[float, Optional[float]]) -> List[str]:
+                            copy_range: Tuple[float, Optional[float]],
+                            frame_count: int) -> List[str]:
         """Команда вырезания без пересжатия: -ss по ключевому кадру, -c copy.
 
         ``copy_range`` — (начало, конец-исключающий) в секундах; ``None``
         вместо конца — до конца файла. Диапазон обязан начинаться с
         ключевого кадра: иначе ffmpeg молча притянет предыдущий ключевой
         кадр и в нарезку попадут лишние кадры (это ловит сверка).
+
+        Верхняя граница — ``-frames:v``, а не ``-t``: у B-кадров порядок
+        выдачи не совпадает с метками, и секундный конец захватывает
+        лишний кадр (на MP4 проверено: -t даёт 12 кадров вместо 10).
         """
         t0, t1 = copy_range
         t0 = float(t0)
@@ -92,6 +100,9 @@ class Exporter:
             if t1 <= t0:
                 raise FFmpegError(
                     f"Некорректный диапазон копирования: {t0}..{t1}")
+        if frame_count < 1:
+            raise FFmpegError(
+                f"Некорректное число кадров копирования: {frame_count}")
         cmd = [
             "ffmpeg",
             "-loglevel",
@@ -105,12 +116,10 @@ class Exporter:
             "-map",
             "0:v:0",
             "-an",
-        ]
-        if t1 is not None:
-            # Верхняя граница — начало следующего GOP: его ключевой кадр
-            # не входит (ffmpeg режет по PTS пакета).
-            cmd += ["-t", _seconds(t1 - t0)]
-        cmd += [
+            # Ровно кадры диапазона. Секундный -t на B-кадрах берёт
+            # лишний кадр; счётчик кадров от порядка меток не зависит.
+            "-frames:v",
+            str(int(frame_count)),
             "-c",
             "copy",
             "-avoid_negative_ts",
@@ -136,7 +145,8 @@ class Exporter:
         копирование игнорируют — остаётся проверенный libx264-путь.
         """
         if copy_range is not None and self._copy_allowed(target_file):
-            return self._build_copy_command(target_file, copy_range)
+            return self._build_copy_command(
+                target_file, copy_range, end - start + 1)
         # Аргумент передаётся списком (subprocess), поэтому кавычки не нужны.
         # БЕЗ setpts: setpts=N/... съедает один кадр из выхлопа (доказано
         # матрицей: 5 отобранных -> 4 в файле; без setpts — ровно). Метки
@@ -262,6 +272,7 @@ class Exporter:
         cancelled: Optional[Callable[[], bool]] = None,
         frame_ts_ranges: Optional[Sequence[Optional[Tuple[float, float]]]] = None,
         copy_ranges: Optional[Sequence[Optional[Tuple[float, Optional[float]]]]] = None,
+        indices: Optional[Sequence[int]] = None,
     ) -> List[str]:
         """Режет все фрагменты и возвращает список созданных файлов.
 
@@ -275,6 +286,9 @@ class Exporter:
             параллельно fragments для копирования без пересжатия. None в
             элементе — фрагмент пересжатием. Если копирование сорвалось,
             фрагмент автоматически пересжимается.
+        :param indices: опционально исходные номера фрагментов (1-based)
+            параллельно fragments. Нужны при переэкспорте подмножества:
+            имена файлов и прогресс сохраняют нумерацию полного набора.
         :return: пути к скрытым частичным файлам (публикация — publish()).
         """
         if not shutil.which("ffmpeg"):
@@ -284,10 +298,15 @@ class Exporter:
             raise FFmpegError("frame_ts_ranges не совпадает с fragments по длине")
         if copy_ranges is not None and len(copy_ranges) != len(fragments):
             raise FFmpegError("copy_ranges не совпадает с fragments по длине")
+        if indices is not None and len(indices) != len(fragments):
+            raise FFmpegError("indices не совпадает с fragments по длине")
 
         created: List[str] = []
         total = len(fragments)
-        for fragment_ind, (start, end) in enumerate(fragments, 1):
+        numbers = list(indices) if indices is not None else list(
+            range(1, total + 1))
+        for position, ((start, end), fragment_ind) in enumerate(
+                zip(fragments, numbers), 1):
             # Одиночный кадр (start == end) — PNG: видео-контейнер с одним
             # кадром неудобен потребителю и хуже сверяется.
             suffix = ".png" if start == end else self.target_suffix
@@ -299,8 +318,12 @@ class Exporter:
             if progress:
                 progress(fragment_ind, total, (start, end))
 
-            frame_ts_range = frame_ts_ranges[fragment_ind - 1] if frame_ts_ranges is not None else None
-            copy_range = copy_ranges[fragment_ind - 1] if copy_ranges is not None else None
+            frame_ts_range = (
+                frame_ts_ranges[position - 1]
+                if frame_ts_ranges is not None else None)
+            copy_range = (
+                copy_ranges[position - 1]
+                if copy_ranges is not None else None)
             used_copy = (copy_range is not None
                          and self._copy_allowed(partial_file))
             self._create_partial(partial_file)

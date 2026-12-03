@@ -87,6 +87,113 @@ class GopStartsTest(SimpleTestCase):
             self.assertEqual(fp.get_gop_starts("x.avi"), [])
 
 
+class CopyStreamSafeTest(SimpleTestCase):
+    """Разрешение копирования: контейнер + PTS + B-кадры."""
+
+    def _provider(self, unreliable: bool):
+        idx = mock.Mock(pts_unreliable=unreliable)
+        return mock.Mock(_ensure_index=lambda: idx)
+
+    def test_unknown_container_is_never_copied(self):
+        """MPG/TS и прочее — только пересжатие, даже без открытия файла."""
+        self.assertFalse(fp.copy_stream_safe("x.mpg"))
+        self.assertFalse(fp.copy_stream_safe("x.ts"))
+
+    def test_unreliable_pts_disables_copy(self):
+        with mock.patch.object(
+                fp, "_get_provider", return_value=self._provider(True)):
+            self.assertFalse(fp.copy_stream_safe("x.avi"))
+
+    def test_mp4_allows_b_frames(self):
+        """MP4 с B-кадрами копируется точно: -frames:v не зависит от меток."""
+        with mock.patch.object(
+                fp, "_get_provider", return_value=self._provider(False)):
+            self.assertTrue(fp.copy_stream_safe("x.mp4"))
+
+    def test_mkv_without_b_frames_allowed(self):
+        with mock.patch.object(
+                fp, "_get_provider", return_value=self._provider(False)), \
+                mock.patch.object(fp, "_has_b_frames", return_value=False):
+            self.assertTrue(fp.copy_stream_safe("x.mkv"))
+
+    def test_mkv_with_b_frames_disabled(self):
+        with mock.patch.object(
+                fp, "_get_provider", return_value=self._provider(False)), \
+                mock.patch.object(fp, "_has_b_frames", return_value=True):
+            self.assertFalse(fp.copy_stream_safe("x.mkv"))
+
+    def test_avi_with_b_frames_disabled(self):
+        with mock.patch.object(
+                fp, "_get_provider", return_value=self._provider(False)), \
+                mock.patch.object(fp, "_has_b_frames", return_value=True):
+            self.assertFalse(fp.copy_stream_safe("x.avi"))
+
+    def test_has_b_frames_unreadable_is_unsafe(self):
+        """Не смогли прочитать заголовок — считаем B-кадры присутствующими."""
+        self.assertTrue(fp._has_b_frames("/nonexistent/clip.avi"))
+
+    def test_has_b_frames_stream_error_is_unsafe(self):
+        class BadContainer:
+            def __init__(self):
+                self.streams = mock.Mock()
+                self.streams.video = []
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        cont = BadContainer()
+        with mock.patch.object(fp.av, "open", return_value=cont):
+            self.assertTrue(fp._has_b_frames("x.avi"))
+        self.assertTrue(cont.closed)
+
+
+class CopyStreamSafeMediaTest(SimpleTestCase):
+    """Настоящие файлы: определение B-кадров по заголовку кодека."""
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("ffmpeg") is None:
+            raise unittest.SkipTest("ffmpeg не найден")
+        super().setUpClass()
+        cls.tmpdir = tempfile.TemporaryDirectory(prefix="vccopysafe_")
+        cls.paths = {}
+        for ext in ("mp4", "mkv", "avi"):
+            for bframes in (0, 2):
+                path = os.path.join(
+                    cls.tmpdir.name, f"clip_{ext}_{bframes}.{ext}")
+                subprocess.run(
+                    ["ffmpeg", "-y", "-f", "lavfi",
+                     "-i", "testsrc2=size=64x64:rate=10:duration=1.5",
+                     "-c:v", "libx264", "-preset", "ultrafast",
+                     "-g", "5", "-bf", str(bframes),
+                     "-pix_fmt", "yuv420p", path],
+                    check=True, capture_output=True)
+                cls.paths[(ext, bframes)] = path
+
+    @classmethod
+    def tearDownClass(cls):
+        for path in cls.paths.values():
+            fp.close_source(path)
+        cls.tmpdir.cleanup()
+        super().tearDownClass()
+
+    def test_mp4_with_b_frames_is_copy_safe(self):
+        self.assertTrue(fp.copy_stream_safe(self.paths[("mp4", 2)]))
+
+    def test_mkv_without_b_frames_is_copy_safe(self):
+        self.assertTrue(fp.copy_stream_safe(self.paths[("mkv", 0)]))
+
+    def test_mkv_with_b_frames_is_not_copy_safe(self):
+        self.assertFalse(fp.copy_stream_safe(self.paths[("mkv", 2)]))
+
+    def test_avi_without_b_frames_is_copy_safe(self):
+        self.assertTrue(fp.copy_stream_safe(self.paths[("avi", 0)]))
+
+    def test_avi_with_b_frames_is_not_copy_safe(self):
+        self.assertFalse(fp.copy_stream_safe(self.paths[("avi", 2)]))
+
+
 class GopIndexTest(SimpleTestCase):
     """Чистые юнит-тесты геометрии GOP без медиа."""
 

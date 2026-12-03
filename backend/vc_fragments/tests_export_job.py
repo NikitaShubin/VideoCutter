@@ -81,7 +81,7 @@ class ExportJobTestBase(WorkspaceApiTestBase):
         FakeExporter.gate = None
         FakeExporter.seen_progress = []
         self.check_verify = mock.patch.object(
-            export_views, "_verify_export_cuts")
+            export_views, "_collect_export_cut_failures", return_value=[])
         self.check_verify.start()
         self.addCleanup(self.check_verify.stop)
         self.vpts = [i * 100000 for i in range(12)]

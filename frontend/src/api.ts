@@ -103,7 +103,11 @@ async function json<T>(res: Response): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new Error(detail);
+    // Статус нужен вызывающему: 404 операции — повод свериться с диском,
+    // а сетевой сбой — повод повторить опрос, а не объявлять провал.
+    const error = new Error(detail) as Error & { status?: number };
+    error.status = res.status;
+    throw error;
   }
   return res.json() as Promise<T>;
 }
@@ -648,6 +652,11 @@ function jobToExportStatus(job: Job): ExportStatus {
   if (job.status === "cancelled") {
     return { state: "cancelled", jobId };
   }
+  if (job.status === "interrupted" && job.type === "export.fragments") {
+    // Экспорт возобновляемый: планировщик вернёт его в очередь при старте.
+    // Показывать терминальную ошибку в этом окне — ложная тревога.
+    return { state: "running", index, total: total || 1, jobId };
+  }
   if (job.status === "error" || job.status === "interrupted") {
     return {
       state: "error",
@@ -689,18 +698,25 @@ export function getExportStatus(pairId: string): Promise<ExportStatus> {
   );
 }
 
-export function cancelExport(pairId: string): Promise<ExportStatus> {
-  return listJobs({
-    type: "export.fragments",
-    target: `task:${pairId}`,
-    limit: 20,
-  }).then((body) => {
-    const active = body.jobs.find(
-      (job) => job.status === "queued" || job.status === "running",
+/** Отмена по известному id: не зависит от лимита и видимости списка. */
+export function cancelExportJob(jobId: string): Promise<ExportStatus> {
+  return cancelJob(jobId).then(jobToExportStatus);
+}
+
+/** Статус из папки задачи: работает, когда запись планировщика пропала. */
+export function getTaskExportStatus(pairId: string): Promise<ExportStatus> {
+  type DiskStatus = Omit<ExportStatus, "state"> & {
+    state: ExportStatus["state"] | "queued";
+  };
+  return apiFetch(
+    `${BASE}/pairs/${encodeURIComponent(pairId)}/export/status`,
+  )
+    .then((r) => json<DiskStatus>(r))
+    .then((st) =>
+      st.state === "queued"
+        ? { state: "running" as const, index: 0, total: st.total ?? 1 }
+        : (st as ExportStatus),
     );
-    if (!active) throw new Error("Экспорт не выполняется для этой задачи");
-    return cancelJob(active.id).then(jobToExportStatus);
-  });
 }
 
 export function deleteExport(pairId: string): Promise<ExportStatus> {

@@ -1755,12 +1755,59 @@ def get_gop_starts(path: str) -> list:
     Копировать поток можно только с ключевого кадра. Файлам с
     недостоверными метками (pts_unreliable) не доверяем: границы групп
     там гадаются декодером, поэтому отдаём пустой список — экспорт идёт
-    пересжатием.
+    пересжатием. Сами начала GOP копирование не разрешают: контейнер и
+    B-кадры проверяет ``copy_stream_safe``.
     """
     idx = _get_provider(path)._ensure_index()
     if idx.pts_unreliable:
         return []
     return list(idx.bounds[:-1])
+
+
+# MP4-семейство переживает копирование и с B-кадрами: счётчик -frames:v
+# отдаёт ровно выбранное число кадров. MKV/AVI с B-кадрами копирование
+# сдвигает выход (проверено: старт с кадра 0 / лишние кадры), поэтому
+# там копируем только потоки без B-кадров.
+_COPY_ANY_B_EXTS = (".mp4", ".mov", ".m4v")
+_COPY_NO_B_EXTS = (".mkv", ".avi")
+
+
+def _has_b_frames(path: str) -> bool:
+    """Есть ли B-кадры в видеопотоке; неизвестность трактуем как «есть»."""
+    try:
+        cont = av.open(path)
+    except Exception:
+        return True
+    try:
+        return bool(cont.streams.video[0].codec_context.has_b_frames)
+    except Exception:
+        return True
+    finally:
+        cont.close()
+
+
+def copy_stream_safe(path: str) -> bool:
+    """Можно ли копировать поток файла без пересжатия.
+
+    Кроме контейнера проверяются два условия, от которых зависит
+    точность границ:
+
+    * PTS достоверны (``pts_unreliable``): иначе seek/границы гадаются;
+    * для MKV/AVI нет B-кадров: иначе выход копирования начинается не с
+      выбранного кадра или содержит лишние кадры.
+
+    Неизвестный контейнер — всегда пересжатие: тихая оптимизация не
+    должна менять содержимое нарезки.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in _COPY_ANY_B_EXTS and ext not in _COPY_NO_B_EXTS:
+        return False
+    idx = _get_provider(path)._ensure_index()
+    if idx.pts_unreliable:
+        return False
+    if ext in _COPY_ANY_B_EXTS:
+        return True
+    return not _has_b_frames(path)
 
 
 logger = logging.getLogger(__name__)

@@ -6,9 +6,14 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CutEditor } from "./CutEditor";
-import type { VideoPairDetail } from "../types";
+import type { ExportStatus, VideoPairDetail } from "../types";
 import {
+  AuthError,
+  cancelExportJob,
   getCache,
+  getExportJobStatus,
+  getExportStatus,
+  getTaskExportStatus,
   replaceFragments,
   startExport,
   deleteExport,
@@ -58,6 +63,15 @@ vi.mock("../api", async (importOriginal) => {
       }),
     ),
     getExportStatus: vi.fn(() => Promise.resolve({ state: "idle" as const })),
+    getExportJobStatus: vi.fn(() =>
+      Promise.resolve({ state: "idle" as const }),
+    ),
+    getTaskExportStatus: vi.fn(() =>
+      Promise.resolve({ state: "idle" as const }),
+    ),
+    cancelExportJob: vi.fn(() =>
+      Promise.resolve({ state: "cancelling" as const }),
+    ),
     deleteExport: vi.fn(() => Promise.resolve({ state: "idle" as const })),
   };
 });
@@ -1640,6 +1654,361 @@ describe("экспорт без фрагментов", () => {
     const btn = topButton(host, "Экспорт");
     expect(btn.disabled).toBe(false);
     expect(btn.title).toBe("Экспорт");
+    unmount();
+  });
+});
+
+describe("опрос статуса экспорта", () => {
+  const exported = {
+    state: "done" as const,
+    jobId: "job-1",
+    files: [
+      { index: 1, filename: "source_fragment_1.mp4", url: "/export/1" },
+    ],
+  };
+
+  function withFragment(): void {
+    pairDetail = {
+      ...oneFrame(50, 0),
+      fragments: [{ start: 0, end: 10, comment: "" }],
+    };
+  }
+
+  it("медленный старт не выдаёт «нет статуса» до ответа сервера", async () => {
+    withFragment();
+    let answerStart: (st: ExportStatus) => void = () => {};
+    vi.mocked(startExport).mockImplementationOnce(
+      () =>
+        new Promise<ExportStatus>((resolve) => {
+          answerStart = resolve;
+        }),
+    );
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    // Сервер ещё принимает заявку — опрашивать нечего: первый опрос
+    // по задаче увидел бы пустую историю и объявил экспорт прерванным.
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent ?? "").not.toContain(
+      "Экспорт прерван",
+    );
+
+    await act(async () => {
+      answerStart({ state: "running", jobId: "job-1", index: 0, total: 1 });
+    });
+    vi.mocked(getExportJobStatus).mockResolvedValueOnce(exported);
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Экспортировано фрагментов: 1",
+    );
+    unmount();
+  });
+
+  it("поздний ответ прошлого опроса не перетирает готовый экспорт", async () => {
+    withFragment();
+    vi.mocked(startExport).mockResolvedValueOnce({
+      state: "running",
+      jobId: "job-1",
+      index: 0,
+      total: 1,
+    });
+    let failSlow: (error: Error) => void = () => {};
+    const slow = new Promise<ExportStatus>((_resolve, reject) => {
+      failSlow = reject;
+    });
+    vi.mocked(getExportJobStatus)
+      .mockImplementationOnce(() => slow)
+      .mockResolvedValueOnce(exported);
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000); // первый опрос завис
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000); // второй увидел готовый экспорт
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Экспортировано фрагментов: 1",
+    );
+
+    await act(async () => {
+      failSlow(new Error("таймаут"));
+    });
+    const text = host.querySelector(".flash")?.textContent ?? "";
+    expect(text).toContain("Экспортировано фрагментов: 1");
+    expect(text).not.toContain("Ошибка опроса экспорта");
+    unmount();
+  });
+
+  const running = {
+    state: "running" as const,
+    jobId: "job-1",
+    index: 0,
+    total: 1,
+  };
+
+  function exportButton(host: HTMLElement): HTMLButtonElement {
+    return host.querySelector<HTMLButtonElement>(".toolbar-export")!;
+  }
+
+  it("одиночный сбой опроса не объявляет ошибку", async () => {
+    withFragment();
+    vi.mocked(startExport).mockResolvedValueOnce(running);
+    vi.mocked(getExportJobStatus)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(exported);
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent ?? "").not.toContain(
+      "Ошибка опроса экспорта",
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Экспортировано фрагментов: 1",
+    );
+    unmount();
+  });
+
+  it("потеря доступа не ждёт серию повторов", async () => {
+    withFragment();
+    vi.mocked(startExport).mockResolvedValueOnce(running);
+    vi.mocked(getExportJobStatus).mockRejectedValueOnce(
+      new AuthError("Нужен токен доступа"),
+    );
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Ошибка опроса экспорта",
+    );
+    unmount();
+  });
+
+  it("долгий сбой опроса сдаётся с ошибкой, а не молчит вечно", async () => {
+    withFragment();
+    vi.mocked(startExport).mockResolvedValueOnce(running);
+    for (let i = 0; i < 15; i += 1) {
+      vi.mocked(getExportJobStatus).mockRejectedValueOnce(
+        new TypeError("Failed to fetch"),
+      );
+    }
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    for (let i = 0; i < 14; i += 1) {
+      await act(async () => {
+        vi.advanceTimersByTime(2000);
+      });
+    }
+    expect(host.querySelector(".flash")?.textContent ?? "").not.toContain(
+      "Ошибка опроса экспорта",
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Ошибка опроса экспорта",
+    );
+    unmount();
+  });
+
+  it("потерянный ответ старта подхватывает уже запущенный экспорт", async () => {
+    withFragment();
+    const { host, unmount } = await mountEditor();
+    vi.mocked(startExport).mockRejectedValueOnce(
+      new TypeError("Failed to fetch"),
+    );
+    vi.mocked(getExportStatus).mockResolvedValueOnce({
+      state: "running",
+      jobId: "job-2",
+      index: 0,
+      total: 1,
+    });
+    vi.mocked(getExportJobStatus).mockResolvedValueOnce(exported);
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    expect(host.querySelector(".flash")?.textContent ?? "").not.toContain(
+      "Ошибка экспорта",
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Экспортировано фрагментов: 1",
+    );
+    unmount();
+  });
+
+  it("отмена во время старта переживает потерянный ответ", async () => {
+    withFragment();
+    let failStart: (error: Error) => void = () => {};
+    vi.mocked(startExport).mockImplementationOnce(
+      () =>
+        new Promise<ExportStatus>((_resolve, reject) => {
+          failStart = reject;
+        }),
+    );
+    vi.mocked(getExportStatus)
+      // Первый вызов — эффект входа: активного экспорта ещё нет.
+      .mockResolvedValueOnce({ state: "idle" })
+      // Второй — сверка после потерянного ответа старта.
+      .mockResolvedValueOnce({
+        state: "running",
+        jobId: "job-2",
+        index: 0,
+        total: 1,
+      });
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      exportButton(host).click();
+    });
+    await act(async () => {
+      failStart(new TypeError("Failed to fetch"));
+    });
+    expect(cancelExportJob).toHaveBeenCalledWith("job-2");
+    unmount();
+  });
+
+  it("старая запись done не выдаётся за результат потерянного старта", async () => {
+    withFragment();
+    vi.mocked(startExport).mockRejectedValueOnce(
+      new TypeError("Failed to fetch"),
+    );
+    // Запись операции осталась с прошлого прогона, а файлов на диске уже нет.
+    vi.mocked(getExportStatus).mockResolvedValueOnce(exported);
+    vi.mocked(getTaskExportStatus).mockResolvedValueOnce({ state: "idle" });
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    const text = host.querySelector(".flash")?.textContent ?? "";
+    expect(text).toContain("Ошибка экспорта");
+    expect(text).not.toContain("Экспортировано фрагментов");
+    unmount();
+  });
+
+  it("отмена после завершения не показывает ошибку отмены", async () => {
+    withFragment();
+    vi.mocked(startExport).mockResolvedValueOnce(running);
+    vi.mocked(cancelExportJob).mockRejectedValueOnce(
+      new Error("операция уже завершена"),
+    );
+    vi.mocked(getExportJobStatus).mockResolvedValueOnce(exported);
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      exportButton(host).click();
+    });
+    expect(cancelExportJob).toHaveBeenCalledWith("job-1");
+    const text = host.querySelector(".flash")?.textContent ?? "";
+    expect(text).not.toContain("Не удалось отменить");
+    expect(text).toContain("Экспортировано фрагментов: 1");
+    unmount();
+  });
+
+  it("отмена во время медленного старта срабатывает после ответа", async () => {
+    withFragment();
+    let answerStart: (st: ExportStatus) => void = () => {};
+    vi.mocked(startExport).mockImplementationOnce(
+      () =>
+        new Promise<ExportStatus>((resolve) => {
+          answerStart = resolve;
+        }),
+    );
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      exportButton(host).click();
+    });
+    expect(cancelExportJob).not.toHaveBeenCalled();
+    expect(host.querySelector(".flash")?.textContent).toContain("запускается");
+
+    await act(async () => {
+      answerStart(running);
+    });
+    expect(cancelExportJob).toHaveBeenCalledWith("job-1");
+    vi.mocked(getExportJobStatus).mockResolvedValueOnce({
+      state: "cancelled",
+      jobId: "job-1",
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Экспорт отменён",
+    );
+    unmount();
+  });
+
+  it("пропавшая запись операции восстанавливает готовый экспорт с диска", async () => {
+    withFragment();
+    vi.mocked(startExport).mockResolvedValueOnce(running);
+    const missing = Object.assign(new Error("операция не найдена"), {
+      status: 404,
+    });
+    vi.mocked(getExportJobStatus).mockRejectedValueOnce(missing);
+    vi.mocked(getTaskExportStatus).mockResolvedValueOnce(exported);
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    const text = host.querySelector(".flash")?.textContent ?? "";
+    expect(text).toContain("Экспортировано фрагментов: 1");
+    expect(text).not.toContain("Ошибка опроса");
+    unmount();
+  });
+
+  it("без записи и без файлов сообщает о прерывании", async () => {
+    withFragment();
+    vi.mocked(startExport).mockResolvedValueOnce(running);
+    const missing = Object.assign(new Error("операция не найдена"), {
+      status: 404,
+    });
+    vi.mocked(getExportJobStatus).mockRejectedValueOnce(missing);
+    vi.mocked(getTaskExportStatus).mockResolvedValueOnce({ state: "idle" });
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(host.querySelector(".flash")?.textContent).toContain(
+      "Экспорт прерван",
+    );
     unmount();
   });
 });
