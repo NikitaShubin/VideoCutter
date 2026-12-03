@@ -399,10 +399,44 @@ class Scheduler:
                 return False
         return True
 
+    def _dep_failure_locked(self, dep: Job) -> Optional[Tuple[str, str]]:
+        """Почему зависимый не должен ждать эту предпосылку."""
+        if dep.status == CANCELLED:
+            return ("prerequisite_cancelled", "Предпосылка отменена")
+        if dep.status == INTERRUPTED:
+            dep_type = self.registry.get(dep.type)
+            if dep_type is None or dep_type.resumable:
+                return None
+        elif dep.status != ERROR:
+            return None
+        summary = (dep.error or {}).get("message", "")
+        return ("prerequisite_failed",
+                "Предпосылка завершилась ошибкой"
+                + (f": {summary}" if summary else ""))
+
+    def _fail_waiting_locked(self) -> None:
+        """Зависимый, поставленный после провала предпосылки, не ждёт вечно.
+
+        Провал мог случиться до создания зависимой операции; признак
+        берётся с диска, поэтому перезапуск лечит и старые записи.
+        """
+        for job in list(self._jobs.values()):
+            if job.status != QUEUED:
+                continue
+            for dep_id in job.depends_on:
+                dep = self._jobs.get(dep_id)
+                if dep is None:
+                    continue
+                failure = self._dep_failure_locked(dep)
+                if failure is not None:
+                    self._fail_locked(job, *failure)
+                    break
+
     def _pump_locked(self) -> None:
         if self._stopping:
             return
         self._maybe_prune_locked()
+        self._fail_waiting_locked()
         while len(self._running) < self._max_workers:
             ready = [
                 job for job in self._jobs.values()
@@ -559,20 +593,23 @@ class Scheduler:
             self._pump_locked()
             return job
 
+    def _fail_locked(self, job: Job, code: str, message: str) -> None:
+        job.status = ERROR
+        job.error = {"code": code, "message": message}
+        job.finished_at = now_iso()
+        self._save_locked(job)
+        self._record("job.error", job, message)
+        self._fail_dependents_locked(
+            job.id, code="prerequisite_failed",
+            message="Предпосылка завершилась ошибкой")
+
     def _fail_dependents_locked(self, failed_id: str, *,
                                 code: str = "prerequisite_cancelled",
                                 message: str = "Предпосылка отменена") -> None:
         for job in list(self._jobs.values()):
             if not job.active or failed_id not in job.depends_on:
                 continue
-            job.status = ERROR
-            job.error = {"code": code, "message": message}
-            job.finished_at = now_iso()
-            self._save_locked(job)
-            self._record("job.error", job, job.error["message"])
-            self._fail_dependents_locked(
-                job.id, code="prerequisite_failed",
-                message="Предпосылка завершилась ошибкой")
+            self._fail_locked(job, code, message)
 
     def retry(self, job_id: str) -> Job:
         with self._lock:

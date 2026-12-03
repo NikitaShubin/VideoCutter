@@ -576,6 +576,20 @@ class ResumeTests(SchedulerTestBase):
         self.assertEqual(dependent.status, "error")
         self.assertEqual(dependent.error["code"], "prerequisite_failed")
 
+    def test_restart_of_failed_prerequisite_fails_dependent(self):
+        self.make()
+        self.store.save(self._stored(
+            status="error",
+            error={"code": "executor_error", "message": "сломалось"}))
+        self.store.save(self._dependent("a" * 36))
+
+        s = self.scheduler()
+
+        dependent = s.get("b" * 36)
+        self.assertEqual(dependent.status, "error")
+        self.assertEqual(dependent.error["code"], "prerequisite_failed")
+        self.assertIn("сломалось", dependent.error["message"])
+
     def test_restart_of_cancelled_prerequisite_fails_dependent(self):
         self.make()
         self.store.save(self._stored(cancel_requested=True))
@@ -707,6 +721,28 @@ class DependencyTests(SchedulerTestBase):
         self.assertEqual(s.get(child.id).error["code"],
                          "prerequisite_failed")
         self.assertIn("сломалось", s.get(child.id).error["message"])
+
+    def test_dependent_submitted_after_failed_prerequisite_fails(self):
+        self.make(key="parent", lane="system", resumable=False,
+                  executor=lambda job, ctx: (_ for _ in ()).throw(
+                      JobInterrupted()))
+        self.make(key="child", lane="export",
+                  executor=lambda job, ctx: None)
+        s = self.scheduler()
+        parent, _ = self.submit(
+            s, type="parent", target={"kind": "task", "id": "t1"})
+        self.assertTrue(wait_until(
+            lambda: s.get(parent.id).status == "interrupted"))
+
+        # Родитель уже терминален: зависимый, созданный после этого,
+        # обязан упасть сразу, а не ждать в очереди вечно.
+        child, _ = self.submit(
+            s, type="child", target={"kind": "task", "id": "t2"},
+            depends_on=[parent.id])
+
+        self.assertTrue(wait_until(lambda: s.get(child.id).status == "error"))
+        self.assertEqual(s.get(child.id).error["code"],
+                         "prerequisite_failed")
 
     def test_prerequisite_is_materialized_and_ordered(self):
         gate = Gate()
