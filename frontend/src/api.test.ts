@@ -5,6 +5,7 @@ import {
   annotationsUrl,
   AuthError,
   bumpWorkspaceNonce,
+  cancelTaskExport,
   clearAuthToken,
   deleteProject,
   downloadFile,
@@ -309,6 +310,14 @@ describe("fetch-слой", () => {
     const st = await getExportJobStatus("j1");
     expect(st.state).toBe("running");
     expect(st.jobId).toBe("j1");
+  });
+
+  it("cancelTaskExport отменяет legacy-прогон по задаче", async () => {
+    queued.push({ status: 200, json: { state: "cancelling" } });
+    const st = await cancelTaskExport("a");
+    expect(seen[0].url).toBe("/api/v1/pairs/a/export/cancel");
+    expect(seen[0].method).toBe("POST");
+    expect(st.state).toBe("cancelling");
   });
 
   it("getTaskExportStatus читает диск и переводит queued в running", async () => {

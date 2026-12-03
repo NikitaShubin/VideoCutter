@@ -10,6 +10,7 @@ import type { ExportStatus, VideoPairDetail } from "../types";
 import {
   AuthError,
   cancelExportJob,
+  cancelTaskExport,
   getCache,
   getExportJobStatus,
   getExportStatus,
@@ -70,6 +71,9 @@ vi.mock("../api", async (importOriginal) => {
       Promise.resolve({ state: "idle" as const }),
     ),
     cancelExportJob: vi.fn(() =>
+      Promise.resolve({ state: "cancelling" as const }),
+    ),
+    cancelTaskExport: vi.fn(() =>
       Promise.resolve({ state: "cancelling" as const }),
     ),
     deleteExport: vi.fn(() => Promise.resolve({ state: "idle" as const })),
@@ -1892,6 +1896,61 @@ describe("опрос статуса экспорта", () => {
       failStart(new TypeError("Failed to fetch"));
     });
     expect(cancelExportJob).toHaveBeenCalledWith("job-2");
+    unmount();
+  });
+
+  it("отмена legacy-экспорта идёт по задаче, а не по id", async () => {
+    withFragment();
+    vi.mocked(startExport).mockRejectedValueOnce(
+      new TypeError("Failed to fetch"),
+    );
+    vi.mocked(getExportStatus)
+      .mockResolvedValueOnce({ state: "idle" }) // эффект входа
+      .mockResolvedValueOnce({ state: "idle" }); // записи операции нет
+    vi.mocked(getTaskExportStatus).mockResolvedValueOnce({
+      state: "running",
+      index: 0,
+      total: 2,
+    });
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      exportButton(host).click();
+    });
+    expect(cancelTaskExport).toHaveBeenCalledWith("ws-test");
+    unmount();
+  });
+
+  it("отмена во время старта переживает потерянный ответ без id", async () => {
+    withFragment();
+    let failStart: (error: Error) => void = () => {};
+    vi.mocked(startExport).mockImplementationOnce(
+      () =>
+        new Promise<ExportStatus>((_resolve, reject) => {
+          failStart = reject;
+        }),
+    );
+    vi.mocked(getExportStatus)
+      .mockResolvedValueOnce({ state: "idle" }) // эффект входа
+      .mockResolvedValueOnce({ state: "idle" }); // записи операции нет
+    vi.mocked(getTaskExportStatus).mockResolvedValueOnce({
+      state: "running",
+      index: 0,
+      total: 2,
+    });
+    const { host, unmount } = await mountEditor();
+    await act(async () => {
+      topButton(host, "Экспорт").click();
+    });
+    await act(async () => {
+      exportButton(host).click();
+    });
+    await act(async () => {
+      failStart(new TypeError("Failed to fetch"));
+    });
+    expect(cancelTaskExport).toHaveBeenCalledWith("ws-test");
     unmount();
   });
 

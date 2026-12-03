@@ -10,6 +10,7 @@ import {
 import {
   AuthError,
   cancelExportJob,
+  cancelTaskExport,
   deleteExport,
   frameUrl,
   getExportJobStatus,
@@ -1668,12 +1669,36 @@ export function CutEditor({
     }
   };
 
+  // Запись операции недоступна, но прогон жив в ExportLedger: отменяем
+  // по задаче, иначе нажатие некуда адресовать.
+  const requestLegacyCancel = async () => {
+    try {
+      const st = await cancelTaskExport(pairId);
+      if (st.state === "cancelled") applyExportPoll(st);
+    } catch (e) {
+      try {
+        const st = await getTaskExportStatus(pairId);
+        if (st.state === "running" || st.state === "cancelling") {
+          flash(`Не удалось отменить экспорт: ${failureReason(e)}`, "error");
+        } else {
+          applyExportPoll(st);
+        }
+      } catch {
+        flash(`Не удалось отменить экспорт: ${failureReason(e)}`, "error");
+      }
+    }
+  };
+
   const handleExport = async (force = false) => {
     // Повтор во время экспорта — отмена, а не второй запуск (кнопка и E
     // работают как переключатель).
     if (exportingRef.current) {
       const jobId = exportJobIdRef.current;
       if (jobId === null) {
+        if (pollLegacyRef.current) {
+          await requestLegacyCancel();
+          return;
+        }
         // POST ещё в полёте: отменять нечего, но нажатие не теряем.
         pendingCancelRef.current = true;
         flash("Экспорт запускается — отмена после старта");
@@ -1744,9 +1769,11 @@ export function CutEditor({
         const total = adopted.total ?? 1;
         setExportProgress((adopted.index ?? 0) / Math.max(1, total));
         // Отмена, нажатая во время старта, не должна потеряться вместе
-        // с ответом: операция уже есть — отменяем её по id.
-        if (cancelPending && adopted.jobId) {
-          await requestCancel(adopted.jobId);
+        // с ответом: операция уже есть — отменяем её по id или по задаче,
+        // если запись операции недоступна.
+        if (cancelPending) {
+          if (adopted.jobId) await requestCancel(adopted.jobId);
+          else if (pollLegacyRef.current) await requestLegacyCancel();
         }
         if (exportingRef.current) startPolling();
       } else if (adopted && adopted.state === "done") {

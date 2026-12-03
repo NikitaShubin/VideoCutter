@@ -703,6 +703,14 @@ export function cancelExportJob(jobId: string): Promise<ExportStatus> {
   return cancelJob(jobId).then(jobToExportStatus);
 }
 
+/** Отмена legacy-прогона по задаче: id операции может быть уже недоступен. */
+export function cancelTaskExport(pairId: string): Promise<ExportStatus> {
+  return apiFetch(
+    `${BASE}/pairs/${encodeURIComponent(pairId)}/export/cancel`,
+    { method: "POST" },
+  ).then((r) => json<ExportStatus>(r));
+}
+
 /** Статус из папки задачи: работает, когда запись планировщика пропала. */
 export function getTaskExportStatus(pairId: string): Promise<ExportStatus> {
   type DiskStatus = Omit<ExportStatus, "state"> & {
