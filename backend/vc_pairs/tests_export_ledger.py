@@ -11,6 +11,7 @@ Run: cd backend && DJANGO_DEBUG=0 python manage.py test vc_pairs.tests_export_le
 import json
 import os
 import stat
+import threading
 from unittest import mock
 
 from export_ledger import LEDGER
@@ -302,6 +303,31 @@ class ExportLedgerPersistenceTests(ExportLedgerTestBase):
         LEDGER.finish(self.ws_id, [path], "hash123")
         sidecar = os.path.join(self.out_dir, ".export-state.json")
         self.assertEqual(stat.S_IMODE(os.stat(sidecar).st_mode), 0o644)
+
+    def test_done_is_not_visible_before_sidecar_is_written(self):
+        path = self._out()
+        want = self._current_hash()
+        started = threading.Event()
+        release = threading.Event()
+        real = LEDGER._write_sidecar
+
+        def slow_write(out_dir, task_hash, created):
+            started.set()
+            release.wait(5)
+            real(out_dir, task_hash, created)
+
+        with mock.patch.object(LEDGER, "_write_sidecar", slow_write):
+            writer = threading.Thread(
+                target=LEDGER.finish, args=(self.ws_id, [path], want))
+            writer.start()
+            self.assertTrue(started.wait(5))
+            # Пока sidecar не на диске, «done» не публикуется: иначе
+            # рестарт в это окно потеряет готовый результат.
+            self.assertIsNone(LEDGER.current_done(self.ws))
+            release.set()
+            writer.join(5)
+
+        self.assertEqual(LEDGER.current_done(self.ws)["state"], "done")
 
     def test_fail_sets_error(self):
         LEDGER.fail("a", "boom")

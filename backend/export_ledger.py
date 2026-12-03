@@ -328,12 +328,15 @@ class ExportLedger:
                 "filename": filename,
                 "url": f"/api/v1/pairs/{ws_id}/export/{filename}",
             })
+        # Сначала диск, потом память: увиденный «done» обязан пережить
+        # рестарт. Обратный порядок терял результат в окне между
+        # публикацией состояния и записью sidecar.
+        if created:
+            self._write_sidecar(os.path.dirname(created[0]), task_hash, created)
         with self.lock:
             self.states[ws_id] = {
                 "state": "done", "files": urls, "hash": task_hash,
             }
-        if created:
-            self._write_sidecar(os.path.dirname(created[0]), task_hash, created)
 
     def fail(self, ws_id: str, message: str) -> None:
         with self.lock:
