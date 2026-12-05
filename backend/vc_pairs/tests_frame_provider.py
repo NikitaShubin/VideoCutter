@@ -2690,7 +2690,8 @@ class BgIndexThreadsTest(SimpleTestCase):
         return Fraction(1, 25000), 24.0, 64, 48, 1, array.array("q", [0]), 0
 
     @staticmethod
-    def _fake_scan_visible(path, tb, kf_us, n_seg, progress=None):
+    def _fake_scan_visible(path, tb, kf_us, n_seg, progress=None, *,
+                           background=False):
         return ([0], True)
 
     def _run_all_and_wait(self):
@@ -2699,19 +2700,30 @@ class BgIndexThreadsTest(SimpleTestCase):
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             with self.lock:
-                if self.done >= len(self.paths):
-                    return
+                done = self.done
+            # _BG_INDEX_STARTED снимается последним: так ждём не только
+            # сканы, но и запись результата/ошибки сборки.
+            with fp._BG_INDEX_LOCK:
+                started = len(fp._BG_INDEX_STARTED)
+            if done >= len(self.paths) and not started:
+                return
             time.sleep(0.02)
         self.fail(f"сборки не завершились: done={self.done}, "
                   f"max_active={self.max_active}")
 
+    def _assert_builds_ok(self):
+        for p in self.paths:
+            self.assertIsNone(fp.index_error(p), p)
+
     def test_no_limit_by_default_builds_run_parallel(self):
         """Без env сборки свежих задач не ждут друг друга (SSD)."""
-        with mock.patch.object(fp, "_scan_packets", self._fake_scan_packets), \
+        with mock.patch.object(fp, "_BG_INDEX_SEM", None), \
+                mock.patch.object(fp, "_scan_packets", self._fake_scan_packets), \
                 mock.patch.object(fp, "_scan_visible", self._fake_scan_visible):
             self._run_all_and_wait()
         self.assertEqual(self.done, 4)
         self.assertEqual(self.max_active, 4)
+        self._assert_builds_ok()
 
     def test_sem_caps_concurrent_builds(self):
         """С лимитом 2 одновременно строятся только две сборки."""
@@ -2722,6 +2734,7 @@ class BgIndexThreadsTest(SimpleTestCase):
             self._run_all_and_wait()
         self.assertEqual(self.done, 4)
         self.assertEqual(self.max_active, 2)
+        self._assert_builds_ok()
 
     def test_threads_env_parsed(self):
         """env VC_INDEX_BG_THREADS: отсутствует/мусор — без лимита."""
@@ -2735,5 +2748,7 @@ class BgIndexThreadsTest(SimpleTestCase):
         for raw, want in cases:
             env = {} if raw is None else {"VC_INDEX_BG_THREADS": raw}
             with self.subTest(raw=raw):
-                with mock.patch.dict(os.environ, env, clear=False):
-                    self.assertEqual(fp._bg_index_threads(), want)
+                # clear=True: чужой VC_INDEX_BG_THREADS из окружения не
+                # должен протекать в проверку «не задан».
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(fp.bg_index_threads(), want)

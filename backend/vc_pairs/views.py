@@ -42,10 +42,31 @@ def _ws_404(name: str) -> JsonResponse:
 
 logger = logging.getLogger(__name__)
 
+
+def _slow_frame_log_s() -> float:
+    """Порог журнала медленных кадров (env VC_FRAME_SLOW_LOG_S, сек).
+
+    Мусор и неположительные значения — 5 с: опечатка в env не должна
+    ронять импорт сервиса и не должна включать журнал на каждом кадре.
+    """
+    raw = os.environ.get("VC_FRAME_SLOW_LOG_S")
+    if not raw:
+        return 5.0
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("VC_FRAME_SLOW_LOG_S=%r не число — порог 5.0 с", raw)
+        return 5.0
+    if value <= 0:
+        logger.warning("VC_FRAME_SLOW_LOG_S=%r <= 0 — порог 5.0 с", raw)
+        return 5.0
+    return value
+
+
 #: Кадр дольше порога (сек) — предупреждение в журнал (env
 #: VC_FRAME_SLOW_LOG_S). Диагностика медленного хранения: на HDD первый
 #: кадр свежей задачи может ждать сборку индекса — надо видеть это в логах.
-_SLOW_FRAME_LOG_S = float(os.environ.get("VC_FRAME_SLOW_LOG_S") or "5.0")
+_SLOW_FRAME_LOG_S = _slow_frame_log_s()
 
 
 #: Нет места/доступа при записи видео (507 Insufficient Storage, RFC 4918).

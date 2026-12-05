@@ -1826,7 +1826,7 @@ _BG_INDEX_STARTED: "set[str]" = set()
 _BG_INDEX_FAILED: "Dict[str, Tuple[Tuple[int, int], str]]" = {}
 
 
-def _bg_index_threads() -> int:
+def bg_index_threads() -> int:
     """Лимит одновременных фоновых сборок индекса (env VC_INDEX_BG_THREADS).
 
     Каждая сборка читает файл целиком: на HDD несколько одновременных
@@ -1847,7 +1847,7 @@ def _bg_index_threads() -> int:
 
 #: Семафор на _bg_index_build; None — сборки без ограничения.
 _BG_INDEX_SEM: Optional[threading.BoundedSemaphore] = None
-_threads = _bg_index_threads()
+_threads = bg_index_threads()
 if _threads > 0:
     _BG_INDEX_SEM = threading.BoundedSemaphore(_threads)
 

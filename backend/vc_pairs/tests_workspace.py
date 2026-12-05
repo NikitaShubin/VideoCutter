@@ -7,6 +7,7 @@
 проверяется тонкий HTTP-слой и откат при битом файле.
 """
 
+import contextlib
 import errno
 import json
 import os
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import SimpleTestCase
 
 from vc_fragments.tests import WorkspaceApiTestBase
 from videocutter.standalone import workspace as ws_fs
@@ -1292,6 +1294,47 @@ class FrameCoverageTests(WorkspaceApiTestBase):
             resp = self.client.get(self.ws_frame_url + "?video=original")
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(m.called)
+
+
+class SlowFrameLogEnvTests(SimpleTestCase):
+    """VC_FRAME_SLOW_LOG_S: плохое значение не роняет импорт сервиса."""
+
+    @contextlib.contextmanager
+    def _reload_with_env(self, raw):
+        import importlib
+
+        import vc_pairs.views as views
+
+        original = os.environ.get("VC_FRAME_SLOW_LOG_S")
+        try:
+            with mock.patch.dict(os.environ,
+                                 {"VC_FRAME_SLOW_LOG_S": raw}):
+                importlib.reload(views)
+                yield views
+        finally:
+            if original is None:
+                os.environ.pop("VC_FRAME_SLOW_LOG_S", None)
+            else:
+                os.environ["VC_FRAME_SLOW_LOG_S"] = original
+            importlib.reload(views)
+
+    def test_bad_value_falls_back_to_default(self):
+        """Мусор/неположительный порог — 5 с и предупреждение, не падение."""
+        for raw in ("abc", "0", "-1"):
+            with self.subTest(raw=raw):
+                with self.assertLogs("vc_pairs.views",
+                                     level="WARNING") as logs:
+                    with self._reload_with_env(raw) as views:
+                        value = views._SLOW_FRAME_LOG_S
+                self.assertEqual(value, 5.0)
+                self.assertIn("VC_FRAME_SLOW_LOG_S", "\n".join(logs.output))
+
+    def test_positive_value_used(self):
+        """Положительный порог берётся как есть, без предупреждения."""
+        with self.assertNoLogs("vc_pairs.views", level="WARNING"):
+            with self._reload_with_env("0.25") as views:
+                value = views._SLOW_FRAME_LOG_S
+        self.assertEqual(value, 0.25)
 
 
 class CacheCoverageTests(WorkspaceApiTestBase):
