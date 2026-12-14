@@ -78,7 +78,7 @@ jobs:
         # родителя), поэтому замер — отдельным прогоном. manage/wsgi/asgi —
         # точки входа, в замер не входят.
         run: |
-          python -m coverage run --source=. --omit="*/tests*,*/migrations/*,*testdata*,*/__pycache__/*,manage.py,*/wsgi.py,*/asgi.py" manage.py test
+          python -m coverage run --source=. --omit="*/tests*,*/migrations/*,*testdata*,*/__pycache__/*,generated/*,*/generated/*,manage.py,*/wsgi.py,*/asgi.py" manage.py test
           python -m coverage report --show-missing --fail-under=99
 
   frontend:
