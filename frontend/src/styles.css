@@ -456,6 +456,15 @@ select option {
   color: var(--text);
 }
 
+.project-panel .project-id {
+  /* Адрес (id папки и project_id) виден, когда не совпал с именем:
+   * иначе внешним скриптам неоткуда взять идентификатор. */
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 0.8em;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Имя проекта — кнопка drill-down на вкладку задач с фильтром. */
 .project-panel .project-open {
   flex: 1;

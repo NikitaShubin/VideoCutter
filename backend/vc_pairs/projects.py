@@ -117,7 +117,7 @@ def _project_update(request, pid: str) -> JsonResponse:
     payload, err = _load_json(request)
     if err is not None:
         return err
-    unknown = set(payload) - {"name", "model"}
+    unknown = set(payload) - {"id", "name", "model"}
     if unknown:
         return _bad_request(f"Неизвестные поля: {', '.join(sorted(unknown))}")
 
@@ -132,6 +132,39 @@ def _project_update(request, pid: str) -> JsonResponse:
         if not isinstance(model, dict):
             return _bad_request("model должен быть объектом")
         meta["model"] = model
+
+    new_pid = pid
+    if "id" in payload:
+        raw_id = payload["id"]
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return _bad_request("id проекта не может быть пустым")
+        try:
+            new_pid = ws_fs.sanitize_workspace_name(raw_id)
+        except ws_fs.InvalidWorkspaceError as e:
+            return _bad_request(str(e))
+
+    if new_pid != pid:
+        # Переезд меняет пути: активные операции по проекту и его задачам
+        # должны завершиться (как у переезда workspace).
+        members = [name for name, current
+                   in project_meta.task_project_ids().items()
+                   if current == pid]
+        jobs = _active_jobs_for(
+            f"project:{pid}", *[f"task:{name}" for name in members])
+        if jobs:
+            return _active_jobs_response(jobs)
+        try:
+            new_pid = project_meta.rename(pid, new_pid, meta=meta)
+        except ws_fs.WorkspaceExistsError as e:
+            return JsonResponse({"error": str(e)}, status=409)
+        except ValueError as e:
+            return _bad_request(str(e))
+        except OSError as e:
+            return JsonResponse({"error": str(e)}, status=500)
+        scan_workspaces()
+        return JsonResponse(
+            _project_entry(project_meta.load(new_pid)))
+
     try:
         meta = project_meta.save(pid, meta)
     except ValueError as e:

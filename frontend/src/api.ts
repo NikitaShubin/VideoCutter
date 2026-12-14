@@ -333,11 +333,15 @@ export function createProject(name: string): Promise<Project> {
   }).then((r) => json<Project>(r));
 }
 
-export function renameProject(id: string, name: string): Promise<Project> {
+export function renameProject(
+  id: string,
+  name: string,
+  newId?: string,
+): Promise<Project> {
   return apiFetch(`${BASE}/projects/${encodeURIComponent(id)}/`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name }),
+    body: JSON.stringify(newId === undefined ? { name } : { name, id: newId }),
   }).then((r) => json<Project>(r));
 }
 

@@ -480,6 +480,11 @@ export function PairList({
     return (projects ?? []).find((p) => p.id === pid)?.name ?? pid;
   };
 
+  // В селекте видно и адрес, когда он разошёлся с именем: иначе проект
+  // camera_12 не найти среди подписей camera_9_2025.
+  const projectLabel = (p: Project): string =>
+    p.id === p.name ? p.name : `${p.name} (${p.id})`;
+
   // Битые задачи по проектам: проект с проблемами помечаем (мягко).
   const defectTasks = useMemo(() => projectDefects(pairs), [pairs]);
 
@@ -663,15 +668,15 @@ export function PairList({
 
   // ─── Управление проектами (панель в шапке списка) ────────────────────────
 
-  const projOp = async (op: () => Promise<unknown>) => {
+  const projOp = async <T,>(op: () => Promise<T>): Promise<T | null> => {
     try {
-      await op();
+      const result = await op();
       setProjError("");
       loadProjects();
-      return true;
+      return result;
     } catch (e) {
       setProjError((e as Error).message);
-      return false;
+      return null;
     }
   };
 
@@ -682,11 +687,24 @@ export function PairList({
   };
 
   const editProjectName = async (p: Project) => {
-    const v = window.prompt("Новое имя проекта", p.name);
+    const v = window.prompt(
+      "Новое имя проекта (адрес изменится вместе с ним)", p.name);
     if (v === null) return;
     const t = v.trim();
-    if (!t || t === p.name) return;
-    await projOp(() => renameProject(p.id, t));
+    // Имя и адрес — одна сущность для пользователя: переименование меняет
+    // и папку проекта, и project_id в task.json. Повторный OK на старом
+    // проекте (имя уже новое, адрес старый) чинит расхождение.
+    if (!t || (t === p.name && p.id === t)) return;
+    const renamed = await projOp(() => renameProject(p.id, t, t));
+    if (!renamed) return;
+    if (projFilter === p.id) pickProjectFilter(renamed.id);
+    try {
+      if (window.localStorage.getItem(PROJ_KEY) === p.id) {
+        window.localStorage.setItem(PROJ_KEY, renamed.id);
+      }
+    } catch {
+      /* ignore */
+    }
   };
 
   const removeProject = async (p: Project, mode: "keep" | "cascade") => {
@@ -1225,7 +1243,7 @@ export function PairList({
                   <option value={PROJ_NONE}>Без проекта</option>
                   {(projects ?? []).map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name}
+                      {projectLabel(p)}
                     </option>
                   ))}
                 </select>
@@ -1314,6 +1332,14 @@ export function PairList({
                       </Hint>
                     )}
                     {p.name}
+                    {p.id !== p.name && (
+                      <span
+                        className="project-id"
+                        title="Адрес проекта (project_id в task.json)"
+                      >
+                        {p.id}
+                      </span>
+                    )}
                   </span>
                   <span className="project-meta">
                     {projectMeta(p)} →
@@ -1336,8 +1362,8 @@ export function PairList({
                   />
                   <button
                     className="pair-edit-btn"
-                    title="Переименовать проект"
-                    aria-label="Переименовать проект"
+                    title="Переименовать проект (имя и адрес)"
+                    aria-label="Переименовать проект (имя и адрес)"
                     onClick={() => void editProjectName(p)}
                   >
                     <span aria-hidden="true">✎</span>

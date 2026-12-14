@@ -8,11 +8,13 @@
 """
 
 import json
+import logging
 import os
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import quote
 
+import project_meta
 import task_meta
 from vc_fragments.tests import WorkspaceApiTestBase
 
@@ -142,7 +144,7 @@ class ProjectCrudTests(ProjectTestBase):
         resp = self.json_put("/api/v1/projects/old/", {"name": "new"})
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(resp.json()["name"], "new")
-        # id неизменяем — это имя папки.
+        # Правка только name папку не двигает; адрес меняется полем id.
         self.assertEqual(resp.json()["id"], "old")
         self.assertTrue(os.path.isfile(
             os.path.join(self._tmpdir, "projects", "old", "project.json")))
@@ -322,11 +324,6 @@ class UploadJoinsDefaultTests(ProjectTestBase):
 # пустые/чужие тела, ошибки сохранения и удаления (5xx), краевые случаи
 # project_meta (битые project.json, мусор в реестре, сбои ФС при миграции).
 
-import logging
-from unittest import mock
-
-import project_meta
-
 
 class ProjectLoadJsonTests(ProjectTestBase):
     """Битые и не-объектные тела запросов (vc_pairs/projects.py: _load_json)."""
@@ -401,6 +398,209 @@ class ProjectDetailUpdateTests(ProjectTestBase):
             resp = self.json_put(
                 self.project_url(p["id"]), {"name": "ok"})
         self.assertEqual(resp.status_code, 400)
+
+
+class ProjectRenameAddressTests(ProjectTestBase):
+    """Переименование адреса проекта: папка, project.json и указатели задач."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.get(self.ws_list_url)  # миграция → default
+        self.p = self.create_project("camera_12")
+        resp = self.json_post(self.tasks_url(self.p["id"]),
+                              {"task_id": self.ws_id})
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_rename_address_moves_folder_and_task_pointer(self):
+        resp = self.json_put(self.project_url("camera_12"), {
+            "id": "camera_9_2025", "name": "camera_9_2025"})
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["id"], "camera_9_2025")
+        self.assertEqual(resp.json()["name"], "camera_9_2025")
+        self.assertEqual(resp.json()["task_count"], 1)
+        self.assertTrue(os.path.isdir(
+            os.path.join(self._tmpdir, "projects", "camera_9_2025")))
+        self.assertFalse(os.path.exists(
+            os.path.join(self._tmpdir, "projects", "camera_12")))
+        self.assertEqual(
+            task_meta.load(self.ws_dir)["project_id"], "camera_9_2025")
+
+        ids = [p["id"] for p in self.client.get(self.projects_url).json()]
+        self.assertIn("camera_9_2025", ids)
+        self.assertNotIn("camera_12", ids)
+
+    def test_rename_address_collision_409(self):
+        self.create_project("taken")
+
+        resp = self.json_put(self.project_url("camera_12"),
+                             {"id": "taken"})
+
+        self.assertEqual(resp.status_code, HTTP_CONFLICT)
+        self.assertTrue(project_meta.exists("camera_12"))
+        self.assertEqual(
+            task_meta.load(self.ws_dir)["project_id"], "camera_12")
+
+    def test_rename_address_rejects_path_400(self):
+        resp = self.json_put(self.project_url("camera_12"),
+                             {"id": "../evil"})
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertTrue(project_meta.exists("camera_12"))
+        self.assertFalse(os.path.exists(
+            os.path.join(os.path.dirname(self._tmpdir), "evil")))
+        self.assertEqual(
+            task_meta.load(self.ws_dir)["project_id"], "camera_12")
+
+    def test_rename_address_requires_string_400(self):
+        for bad in (5, "", "   "):
+            with self.subTest(bad=bad):
+                resp = self.json_put(self.project_url("camera_12"),
+                                     {"id": bad})
+                self.assertEqual(resp.status_code, 400)
+                self.assertTrue(project_meta.exists("camera_12"))
+
+    def test_rename_address_same_id_keeps_folder(self):
+        resp = self.json_put(self.project_url("camera_12"), {
+            "id": "camera_12", "name": "camera_9_2025"})
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["id"], "camera_12")
+        self.assertEqual(resp.json()["name"], "camera_9_2025")
+        self.assertTrue(project_meta.exists("camera_12"))
+        self.assertEqual(
+            task_meta.load(self.ws_dir)["project_id"], "camera_12")
+
+    def test_rename_address_is_409_while_project_has_active_job(self):
+        job = SimpleNamespace(
+            id="job-1", type="backup.project",
+            target={"kind": "project", "id": "camera_12"},
+            active=True, display_status="running")
+        with mock.patch(
+                "vc_pairs.projects._active_jobs_for", return_value=[job]):
+            resp = self.json_put(self.project_url("camera_12"),
+                                 {"id": "camera_9_2025"})
+
+        self.assertEqual(resp.status_code, HTTP_CONFLICT)
+        self.assertEqual(resp.json()["active_jobs"][0]["id"], "job-1")
+        self.assertTrue(project_meta.exists("camera_12"))
+        self.assertEqual(
+            task_meta.load(self.ws_dir)["project_id"], "camera_12")
+
+    def test_rename_address_storage_error_500(self):
+        with mock.patch.object(
+                project_meta, "rename", side_effect=OSError("диск занят")):
+            logging.disable(logging.CRITICAL)
+            try:
+                resp = self.json_put(self.project_url("camera_12"),
+                                     {"id": "camera_9_2025"})
+            finally:
+                logging.disable(logging.NOTSET)
+
+        self.assertEqual(resp.status_code, 500)
+        self.assertTrue(project_meta.exists("camera_12"))
+
+    def test_rename_address_invalid_race_400(self):
+        from videocutter.standalone import workspace as ws_fs
+
+        with mock.patch.object(
+                project_meta, "rename",
+                side_effect=ws_fs.InvalidWorkspaceError("проект исчез")):
+            resp = self.json_put(self.project_url("camera_12"),
+                                 {"id": "camera_9_2025"})
+
+        self.assertEqual(resp.status_code, 400)
+
+
+class ProjectMetaRenameTests(ProjectTestBase):
+    """project_meta.rename: переезд папки и атомарный откат указателей."""
+
+    def setUp(self):
+        super().setUp()
+        self.create_project("old")
+        self.extra_id = "extra-ws"
+        self.extra_dir = os.path.join(self._tmpdir, self.extra_id)
+        os.makedirs(self.extra_dir)
+        meta = task_meta.defaults()
+        meta["project_id"] = "old"
+        task_meta.save(self.extra_dir, meta)
+        project_meta.attach(self.ws_id, "old")
+
+    def test_rename_moves_folder_and_all_members(self):
+        returned = project_meta.rename("old", "new", meta={"name": "new"})
+
+        self.assertEqual(returned, "new")
+        self.assertFalse(project_meta.exists("old"))
+        self.assertTrue(project_meta.exists("new"))
+        self.assertEqual(project_meta.load("new")["name"], "new")
+        with open(os.path.join(self._tmpdir, "projects", "new",
+                               "project.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["id"], "new")
+        for path in (self.ws_dir, self.extra_dir):
+            self.assertEqual(task_meta.load(path)["project_id"], "new")
+
+    def test_rename_does_not_move_task_folder_mtime(self):
+        """Переезд проекта не двигает «Недавние» у его задач."""
+        dir_mtime = os.path.getmtime(self.ws_dir)
+
+        project_meta.rename("old", "new")
+
+        self.assertEqual(os.path.getmtime(self.ws_dir), dir_mtime)
+
+    def test_rename_same_id_returns_it(self):
+        self.assertEqual(project_meta.rename("old", "old"), "old")
+        self.assertTrue(project_meta.exists("old"))
+
+    def test_rename_missing_project_raises(self):
+        with self.assertRaises(ValueError):
+            project_meta.rename("ghost", "new")
+
+    def test_rename_collision_raises(self):
+        self.create_project("new")
+
+        with self.assertRaises(ValueError):
+            project_meta.rename("old", "new")
+
+        self.assertTrue(project_meta.exists("old"))
+        self.assertTrue(project_meta.exists("new"))
+
+    def test_rename_rolls_back_folder_and_pointers_on_write_failure(self):
+        real = project_meta._save_membership
+        calls = []
+
+        def flaky(path, meta):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("boom")
+            real(path, meta)
+
+        with mock.patch.object(project_meta, "_save_membership",
+                               side_effect=flaky):
+            with self.assertRaises(OSError):
+                project_meta.rename("old", "new", meta={"name": "new"})
+
+        self.assertTrue(project_meta.exists("old"))
+        self.assertFalse(project_meta.exists("new"))
+        self.assertEqual(project_meta.load("old")["name"], "old")
+        for path in (self.ws_dir, self.extra_dir):
+            self.assertEqual(task_meta.load(path)["project_id"], "old")
+
+    def test_rename_rolls_back_on_project_save_failure(self):
+        real_save = project_meta.save
+
+        def flaky(pid, meta, root=None):
+            if pid == "new":
+                raise OSError("boom")
+            return real_save(pid, meta, root)
+
+        with mock.patch.object(project_meta, "save", side_effect=flaky):
+            with self.assertRaises(OSError):
+                project_meta.rename("old", "new")
+
+        self.assertTrue(project_meta.exists("old"))
+        self.assertFalse(project_meta.exists("new"))
+        for path in (self.ws_dir, self.extra_dir):
+            self.assertEqual(task_meta.load(path)["project_id"], "old")
 
 
 class _JobRegistry:
@@ -575,6 +775,13 @@ class ProjectMetaLoadTests(ProjectTestBase):
 
     def test_load_missing_none(self):
         self.assertIsNone(project_meta.load("ghost-xyz"))
+
+    def test_load_id_comes_from_folder(self):
+        self._write_project_file(
+            "renamed-folder", '{"id": "stale", "name": "Имя"}')
+
+        self.assertEqual(
+            project_meta.load("renamed-folder")["id"], "renamed-folder")
 
     def test_load_broken_json_defaults(self):
         self._write_project_file("broken", "{not json")

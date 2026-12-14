@@ -12,7 +12,12 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getJobsSummary, listJobs, listProjects } from "../api";
+import {
+  getJobsSummary,
+  listJobs,
+  listProjects,
+  renameProject,
+} from "../api";
 import { PairList } from "./PairList";
 import { RoleField } from "./RoleFields";
 import type { VideoPair } from "../types";
@@ -24,6 +29,13 @@ vi.mock("../api", async (importOriginal) => {
   return {
     ...actual,
     listProjects: vi.fn(async () => []),
+    renameProject: vi.fn(async (id: string, name: string, newId?: string) => ({
+      id: newId ?? id,
+      name,
+      created_at: null,
+      model: { id: null, kind: "", params: {} },
+      task_count: 0,
+    })),
     listJobs: vi.fn(async () => ({ jobs: [], next: null })),
     getJobsSummary: vi.fn(async () => ({
       queued: 0,
@@ -159,6 +171,9 @@ beforeEach(() => {
   // Тесты делят один jsdom: вкладка/фильтры, записанные предыдущим
   // сценарием, иначе утекают в следующий и прячут строки задач.
   window.localStorage.clear();
+  vi.mocked(listProjects).mockReset();
+  vi.mocked(listProjects).mockResolvedValue([]);
+  vi.mocked(renameProject).mockClear();
   vi.mocked(listJobs).mockReset();
   vi.mocked(listJobs).mockResolvedValue({ jobs: [], next: null });
   vi.mocked(getJobsSummary).mockReset();
@@ -711,6 +726,66 @@ describe("фильтры списка", () => {
     });
     expect(search.value).toBe("");
     expect(host.querySelector(".pair-open")).toBeTruthy();
+    unmount();
+  });
+});
+
+describe("проект: имя и адрес", () => {
+  const project = {
+    id: "camera_12",
+    name: "camera_9_2025",
+    created_at: null,
+    model: { id: null, kind: "", params: {} },
+    task_count: 8,
+  };
+
+  async function openProjects(host: HTMLElement) {
+    const tab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      .find((b) => b.textContent?.includes("Проекты"))!;
+    await act(async () => {
+      tab.click();
+    });
+  }
+
+  it("виден адрес, когда он не совпал с именем", async () => {
+    vi.mocked(listProjects).mockResolvedValue([project]);
+    const { host, unmount } = mountList([makePair({ broken: false })]);
+    await openProjects(host);
+
+    expect(host.querySelector(".project-name")?.textContent)
+      .toContain("camera_9_2025");
+    expect(host.querySelector(".project-id")?.textContent).toBe("camera_12");
+    unmount();
+  });
+
+  it("селект фильтра тоже показывает адрес рядом с именем", async () => {
+    vi.mocked(listProjects).mockResolvedValue([project]);
+    const { host, unmount } = mountList([makePair({ broken: false })]);
+    await act(async () => {});
+
+    const labels = [...host.querySelectorAll<HTMLOptionElement>(
+      "#pair-filters option")].map((o) => o.textContent);
+
+    expect(labels).toContain("camera_9_2025 (camera_12)");
+    unmount();
+  });
+
+  it("переименование меняет имя и адрес проекта", async () => {
+    vi.mocked(listProjects).mockResolvedValue([project]);
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue("camera_9_2025");
+    const { host, unmount } = mountList([makePair({ broken: false })]);
+    await openProjects(host);
+
+    const rename = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Переименовать проект (имя и адрес)"]',
+    )!;
+    await act(async () => {
+      rename.click();
+    });
+
+    expect(renameProject).toHaveBeenCalledWith(
+      "camera_12", "camera_9_2025", "camera_9_2025");
+    prompt.mockRestore();
     unmount();
   });
 });

@@ -128,10 +128,14 @@ def load(pid: str, root: Optional[str] = None) -> Optional[Dict[str, Any]]:
         logger.warning("project.json не объект (%s) — дефолты", path)
         return defaults()
     try:
-        return validate(data)
+        checked = validate(data)
     except ValueError as e:
         logger.warning("project.json невалиден (%s): %s — дефолты", path, e)
         return defaults()
+    # id — имя папки (единственный источник правды), поле в файле может
+    # отстать после переезда или ручной правки.
+    checked["id"] = pid
+    return checked
 
 
 def save(pid: str, meta: Dict[str, Any], root: Optional[str] = None) -> Dict[str, Any]:
@@ -171,6 +175,60 @@ def delete(pid: str, root: Optional[str] = None) -> None:
     if not os.path.isdir(path):
         raise ws_fs.InvalidWorkspaceError(f"Проект '{pid}' не найден")
     shutil.rmtree(path)
+
+
+def rename(pid: str, new_pid: str, root: Optional[str] = None,
+           meta: Optional[Dict[str, Any]] = None) -> str:
+    """Меняет адрес проекта (id = имя папки) и указатели всех участников.
+
+    ``meta`` — уже подготовленные метаданные (name/model): пишутся в новый
+    project.json в той же операции, чтобы переименование и правка имени не
+    расходились. Указатели задач обновляются через ``_save_membership`` —
+    mtime папок задач не двигается, сортировка «Недавние» не прыгает.
+
+    При сбое записи папка возвращается на место, а уже переписанные
+    указатели — на старый id. ``id`` в project.json всегда выводится из
+    имени папки (см. ``load``), поэтому отставшее поле файла не страшно.
+
+    :raises ws_fs.InvalidWorkspaceError: новый id некорректен/проекта нет.
+    :raises ws_fs.WorkspaceExistsError: проект с таким id уже есть.
+    """
+    safe = ws_fs.sanitize_workspace_name(new_pid)
+    if safe == pid:
+        return pid
+    src = project_path(pid, root)
+    if not os.path.isdir(src):
+        raise ws_fs.InvalidWorkspaceError(f"Проект '{pid}' не найден")
+    dst = project_path(safe, root)
+    if os.path.exists(dst):
+        raise ws_fs.WorkspaceExistsError(f"Проект '{safe}' уже существует")
+
+    base = _root(root)
+    members = [name for name, current in task_project_ids(root).items()
+               if current == pid]
+    old_meta = load(pid, root) or defaults()
+    new_meta = dict(meta) if meta is not None else old_meta
+
+    os.replace(src, dst)
+    changed = []
+    try:
+        save(safe, new_meta, root)
+        for name in members:
+            path = os.path.join(base, name)
+            task = task_meta.load(path)
+            task["project_id"] = safe
+            _save_membership(path, task)
+            changed.append(name)
+    except Exception:  # noqa: BLE001 — откат и проброс исходной ошибки
+        for name in changed:
+            path = os.path.join(base, name)
+            task = task_meta.load(path)
+            task["project_id"] = pid
+            _save_membership(path, task)
+        os.replace(dst, src)
+        save(pid, old_meta, root)
+        raise
+    return safe
 
 
 def list_projects(root: Optional[str] = None) -> List[Dict[str, Any]]:
